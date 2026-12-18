@@ -1,5 +1,6 @@
 #include "CacheManager.h"
 #include "MediaEditorPage.h"
+#include "SettingsWindows.h"
 #include "UiComponents.h"
 #include "resource.h"
 
@@ -562,6 +563,7 @@ public:
     void PasteFromClipboard();
     void ResetToImport();
     bool IsBusy() const;
+    bool HasOpenProject() const { return view_ != EditorView::Import; }
     HWND WindowHandle() const { return hwnd_; }
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -879,6 +881,7 @@ void MediaEditorPage::PasteFromClipboard() { impl_->PasteFromClipboard(); }
 void MediaEditorPage::ResetToImport() { impl_->ResetToImport(); }
 HWND MediaEditorPage::WindowHandle() const { return impl_->WindowHandle(); }
 bool MediaEditorPage::IsBusy() const { return impl_->IsBusy(); }
+bool MediaEditorPage::HasOpenProject() const { return impl_->HasOpenProject(); }
 
 bool MediaEditorPage::Impl::Create(HINSTANCE instance, HWND parent)
 {
@@ -5501,7 +5504,12 @@ void MediaEditorPage::Impl::BeginVideoExport()
 std::optional<std::filesystem::path> MediaEditorPage::Impl::ChooseVideoOutputPath()
 {
     std::filesystem::path folder = defaultOutputFolder_;
-    if (folder.empty() || !std::filesystem::exists(folder))
+    if (!folder.empty() && !rex::settings::Writable(folder))
+    {
+        MessageBoxW(hwnd_,L"Choose an available default folder in Data & Storage.",L"Output folder unavailable",MB_ICONWARNING);
+        return std::nullopt;
+    }
+    if (folder.empty())
     {
         folder = ExternalToolService::DefaultDownloadsFolder();
     }
@@ -5702,7 +5710,12 @@ std::optional<std::pair<std::filesystem::path, ImageFormat>>
 MediaEditorPage::Impl::ChooseImageOutputPath()
 {
     std::filesystem::path folder = defaultOutputFolder_;
-    if (folder.empty() || !std::filesystem::exists(folder))
+    if (!folder.empty() && !rex::settings::Writable(folder))
+    {
+        MessageBoxW(hwnd_,L"Choose an available default folder in Data & Storage.",L"Output folder unavailable",MB_ICONWARNING);
+        return std::nullopt;
+    }
+    if (folder.empty())
     {
         folder = ExternalToolService::DefaultDownloadsFolder();
     }

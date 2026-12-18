@@ -3108,9 +3108,7 @@ VideoEditorExportResult VideoEditorExportService::Export(
     if (options.encoderMode == VideoEncoderMode::AutomaticGpu && !streamCopyEligible)
     {
         report(VideoEditorExportPhase::Preparing, 0.0, L"Checking available GPU acceleration...");
-        selectedEncoder = compressionService_.SelectAvailableEncoder(
-            options.encoderMode,
-            cancelRequested);
+        selectedEncoder = processRunner_.SelectH264Encoder(tools, cancelRequested);
     }
     report(
         VideoEditorExportPhase::Preparing,
@@ -3259,6 +3257,7 @@ VideoEditorExportResult VideoEditorExportService::Export(
         if (!process.cancelled && process.exitCode != 0 &&
             usedHardware && !cancelRequested.load())
         {
+            ProcessRunner::InvalidateH264Encoder(tools, selectedEncoder);
             CleanupMediaPath(destination);
             report(
                 VideoEditorExportPhase::Preparing,
@@ -4377,20 +4376,19 @@ bool ShellIntegrationService::SetMediaEditorContextMenuEnabled(
     return true;
 }
 
-bool ShellIntegrationService::IsMediaEditorContextMenuEnabled() const
+bool ShellIntegrationService::IsMediaEditorContextMenuEnabled(const std::filesystem::path& executable, bool& partial) const
 {
-    HKEY key = nullptr;
-    const std::wstring commandKey = MediaEditorShellKey(L".png") + L"\\command";
-    const LSTATUS result = RegOpenKeyExW(
-        HKEY_CURRENT_USER,
-        commandKey.c_str(),
-        0,
-        KEY_QUERY_VALUE,
-        &key);
-    if (result == ERROR_SUCCESS)
+    const auto expected = L"\"" + executable.wstring() + L"\" --edit \"%1\"";
+    bool any = false, all = true;
+    for (auto extension : kMediaEditorExtensions)
     {
-        RegCloseKey(key);
-        return true;
+        wchar_t value[2048]{};
+        DWORD bytes=sizeof(value);
+        const auto key = MediaEditorShellKey(extension) + L"\\command";
+        const auto status=RegGetValueW(HKEY_CURRENT_USER,key.c_str(),nullptr,RRF_RT_REG_SZ,nullptr,value,&bytes);
+        any |= status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND;
+        all &= status==ERROR_SUCCESS && !_wcsicmp(expected.c_str(),value);
     }
-    return false;
+    partial=any && !all;
+    return all;
 }

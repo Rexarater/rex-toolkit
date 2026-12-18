@@ -3,6 +3,7 @@
 
 #include <knownfolders.h>
 #include <shlobj.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cwctype>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 
@@ -618,127 +620,55 @@ std::optional<std::wstring> FirstJsonStringOrNumberValue(const std::wstring& jso
     return std::nullopt;
 }
 
-bool JsonHasVideoFormat(const std::wstring& json)
+using MetadataJson = nlohmann::json;
+
+// yt-dlp writes a single JSON line. Authenticated requests can also emit
+// diagnostics on stderr, which shares the process pipe with stdout.
+MetadataJson ReadMetadata(const std::wstring& output)
 {
-    const std::wstring token = L"\"vcodec\"";
-    size_t position = 0;
-    while ((position = json.find(token, position)) != std::wstring::npos)
+    size_t start = 0;
+    while ((start = output.find_first_not_of(L" \t\r\n", start)) != std::wstring::npos)
     {
-        position = json.find(L':', position + token.size());
-        if (position == std::wstring::npos)
+        const auto end = output.find_first_of(L"\r\n", start);
+        if (output[start] == L'{')
         {
-            return false;
+            const auto last = end == std::wstring::npos ? output.end() : output.begin() + end;
+            auto value = MetadataJson::parse(output.begin() + start, last, nullptr, false);
+            if (value.is_object()) return value;
         }
-
-        ++position;
-        while (position < json.size() && std::iswspace(json[position]))
-        {
-            ++position;
-        }
-
-        if (position >= json.size())
-        {
-            return false;
-        }
-
-        if (json.compare(position, 4, L"null") == 0)
-        {
-            position += 4;
-            continue;
-        }
-
-        if (json[position] != L'"')
-        {
-            ++position;
-            continue;
-        }
-
-        ++position;
-        std::wstring value;
-        while (position < json.size())
-        {
-            const wchar_t ch = json[position++];
-            if (ch == L'"')
-            {
-                break;
-            }
-            if (ch == L'\\' && position < json.size())
-            {
-                value.push_back(json[position++]);
-            }
-            else
-            {
-                value.push_back(ch);
-            }
-        }
-
-        value = ToLower(value);
-        if (!value.empty() && value != L"none")
-        {
-            return true;
-        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
     }
-
-    return false;
+    return {};
 }
 
-int JsonMaxVideoHeight(const std::wstring& json)
+std::wstring MetadataText(const MetadataJson& object, const char* key)
 {
-    int maxHeight = 0;
-    const std::wstring heightToken = L"\"height\"";
-    size_t position = 0;
-    while ((position = json.find(heightToken, position)) != std::wstring::npos)
-    {
-        const size_t objectStart = json.rfind(L'{', position);
-        const size_t objectEnd = json.find(L'}', position);
-        if (objectStart == std::wstring::npos || objectEnd == std::wstring::npos || objectStart >= objectEnd)
-        {
-            position += heightToken.size();
-            continue;
-        }
-
-        const std::wstring objectText = json.substr(objectStart, objectEnd - objectStart + 1);
-        const std::wstring vcodec = ToLower(JsonStringValue(objectText, L"vcodec").value_or(L""));
-        if (vcodec.empty() || vcodec == L"none")
-        {
-            position += heightToken.size();
-            continue;
-        }
-
-        if (const auto height = JsonNumberValue(objectText, L"height"))
-        {
-            maxHeight = std::max(maxHeight, static_cast<int>(*height + 0.5));
-        }
-
-        position = objectEnd + 1;
-    }
-
-    return maxHeight;
+    const auto field = object.find(key);
+    return field != object.end() && field->is_string()
+        ? BytesToWide(field->get_ref<const std::string&>()) : std::wstring {};
 }
 
-bool JsonContainsKey(const std::wstring& json, const std::wstring& key)
+bool LooksLikeCollectionMetadata(const MetadataJson& data)
 {
-    return json.find(L"\"" + key + L"\"") != std::wstring::npos;
+    const auto type = ToLower(MetadataText(data, "_type"));
+    const auto extractor = ToLower(MetadataText(data, "extractor_key"));
+    return type == L"playlist" || type == L"multi_video" || type == L"channel" || type == L"url" ||
+        extractor.find(L"playlist") != std::wstring::npos || extractor.find(L"tab") != std::wstring::npos ||
+        extractor.find(L"user") != std::wstring::npos || extractor.find(L"set") != std::wstring::npos ||
+        data.contains("entries");
 }
 
-bool LooksLikeCollectionMetadata(const std::wstring& json)
+bool IsCacheableMetadata(const MetadataJson& data)
 {
-    const std::wstring type = ToLower(JsonStringValue(json, L"_type").value_or(L""));
-    if (type == L"playlist" || type == L"multi_video" || type == L"channel" || type == L"url")
-    {
-        return true;
-    }
-
-    const std::wstring extractor = ToLower(JsonStringValue(json, L"extractor_key").value_or(L""));
-    if (extractor.find(L"playlist") != std::wstring::npos ||
-        extractor.find(L"tab") != std::wstring::npos ||
-        extractor.find(L"user") != std::wstring::npos ||
-        extractor.find(L"set") != std::wstring::npos)
-    {
-        return true;
-    }
-
-    return JsonContainsKey(json, L"entries");
+    const auto liveStatus = MetadataText(data, "live_status");
+    const auto live = data.find("is_live");
+    const auto upcoming = data.find("is_upcoming");
+    const auto age = data.find("age_limit");
+    return MetadataText(data, "availability") == L"public" &&
+        (liveStatus.empty() || liveStatus == L"not_live" || liveStatus == L"was_live") &&
+        (live == data.end() || *live == false) && (upcoming == data.end() || *upcoming == false) &&
+        (age == data.end() || *age == 0);
 }
 
 std::wstring DurationLabel(double secondsValue)
@@ -1826,7 +1756,8 @@ std::optional<LocalMusicAnalysis> AnalyzeMusicFromAudioSample(
     const ExternalToolStatus& tools,
     const ProcessRunner& processRunner,
     const std::atomic_bool& cancelRequested,
-    double durationSeconds)
+    double durationSeconds,
+    const MediaAuthentication& authentication)
 {
     if (!tools.ytDlpFound || !tools.ffmpegFound || cancelRequested.load())
     {
@@ -1841,6 +1772,7 @@ std::optional<LocalMusicAnalysis> AnalyzeMusicFromAudioSample(
         L"--get-url"
     };
     AppendJavascriptRuntimeArguments(streamArguments, tools);
+    AppendMediaAuthenticationArguments(streamArguments, url, authentication);
     streamArguments.push_back(url);
 
     const ProcessResult streamResult = processRunner.Run(
@@ -2085,71 +2017,50 @@ EditorCompatibility ProbeEditorCompatibility(
     return compatibility;
 }
 
-std::filesystem::path MovSourcePath(const std::filesystem::path& finalPath)
-{
-    return finalPath.parent_path() / (finalPath.stem().wstring() + L".rex-source.mkv");
-}
-
-std::filesystem::path CompatibilityOutputPath(const std::filesystem::path& finalPath)
-{
-    return finalPath.parent_path() /
-        (finalPath.stem().wstring() + L".rex-compatible" + finalPath.extension().wstring());
-}
-
 void RemoveFileIfPresent(const std::filesystem::path& path)
 {
     std::error_code error;
     std::filesystem::remove(path, error);
 }
 
-void RemovePartialDownloadArtifacts(
-    const std::filesystem::path& folder,
-    const std::wstring& outputStem,
-    const std::filesystem::path& expectedOutput)
+// Stage beside the destination for a same-volume, no-overwrite final move.
+// Never guess which files in the user's download folder belong to a job.
+class DownloadWorkspace
 {
-    RemoveFileIfPresent(expectedOutput);
-    if (folder.empty() || outputStem.empty())
+public:
+    explicit DownloadWorkspace(const std::filesystem::path& folder)
     {
-        return;
-    }
-
-    std::error_code error;
-    std::filesystem::directory_iterator iterator(folder, error);
-    const std::filesystem::directory_iterator end;
-    while (!error && iterator != end)
-    {
-        const std::filesystem::directory_entry entry = *iterator;
-        iterator.increment(error);
-        if (!entry.is_regular_file(error))
+        const auto prefix = L".rex-download-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64()) + L"-";
+        for (int i = 0; i < 100; ++i)
         {
-            error.clear();
-            continue;
-        }
-
-        const std::wstring fileName = entry.path().filename().wstring();
-        if (fileName.size() <= outputStem.size() ||
-            fileName.compare(0, outputStem.size(), outputStem) != 0 ||
-            fileName[outputStem.size()] != L'.')
-        {
-            continue;
-        }
-
-        const std::wstring suffix = ToLower(fileName.substr(outputStem.size()));
-        const bool fragmentFile = suffix.size() > 2 &&
-            suffix[0] == L'.' &&
-            suffix[1] == L'f' &&
-            std::iswdigit(suffix[2]);
-        const bool temporaryFile =
-            suffix.find(L".part") != std::wstring::npos ||
-            suffix.find(L".ytdl") != std::wstring::npos ||
-            suffix.find(L".temp") != std::wstring::npos;
-        if (fragmentFile || temporaryFile)
-        {
-            std::error_code removeError;
-            std::filesystem::remove(entry.path(), removeError);
+            auto candidate = folder / (prefix + std::to_wstring(i));
+            std::error_code error;
+            if (std::filesystem::create_directory(candidate, error))
+            {
+                path = std::move(candidate);
+                return;
+            }
+            if (error && error != std::errc::file_exists) return;
         }
     }
-}
+    DownloadWorkspace(const DownloadWorkspace&) = delete;
+    DownloadWorkspace& operator=(const DownloadWorkspace&) = delete;
+    ~DownloadWorkspace()
+    {
+        if (path.empty()) return;
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(path, error), end; !error && it != end; it.increment(error))
+        {
+            std::error_code ignored;
+            if (it->is_regular_file(ignored)) RemoveFileIfPresent(it->path());
+        }
+        std::filesystem::remove(path, error);
+    }
+    std::filesystem::path path;
+};
 
 ProcessResult ConvertToEditorCompatibleVideo(
     const std::filesystem::path& sourcePath,
@@ -2452,20 +2363,15 @@ std::wstring JoinMissingToolsMessage(const ExternalToolStatus& tools)
 
 MediaPlatform SupportedPlatformRegistry::DetectPlatform(const std::wstring& url)
 {
-    if (!StartsWithHttp(url))
-    {
-        return MediaPlatform::Unknown;
-    }
-
-    const std::wstring lower = ToLower(url);
-    if (lower.find(L"youtube.com/") != std::wstring::npos ||
-        lower.find(L"youtu.be/") != std::wstring::npos ||
-        lower.find(L"music.youtube.com/") != std::wstring::npos)
+    const std::wstring host = MediaUrlHost(url);
+    if (host == L"youtube.com" || host == L"www.youtube.com" || host == L"m.youtube.com" ||
+        host == L"music.youtube.com" || host == L"youtu.be" || host == L"www.youtu.be")
     {
         return MediaPlatform::YouTube;
     }
 
-    if (lower.find(L"soundcloud.com/") != std::wstring::npos)
+    if (host == L"soundcloud.com" || host == L"www.soundcloud.com" ||
+        host == L"m.soundcloud.com" || host == L"on.soundcloud.com")
     {
         return MediaPlatform::SoundCloud;
     }
@@ -2663,6 +2569,11 @@ ProcessResult ProcessRunner::Run(
     const OutputCallback& outputCallback) const
 {
     ProcessResult result;
+    if (cancelRequested.load())
+    {
+        result.cancelled = true;
+        return result;
+    }
 
     SECURITY_ATTRIBUTES securityAttributes {};
     securityAttributes.nLength = sizeof(securityAttributes);
@@ -2741,7 +2652,32 @@ ProcessResult ProcessRunner::Run(
         return result;
     }
 
-    std::array<char, 4096> buffer {};
+    std::array<char, 16384> buffer {};
+    std::string pending;
+    const auto consume = [&](DWORD count)
+    {
+        pending.append(buffer.data(), count);
+        // A pipe read can end partway through a UTF-8 character.
+        size_t end = pending.size();
+        if (count && end)
+        {
+            size_t start = end - 1;
+            while (start && end - start < 4 && (pending[start] & 0xc0) == 0x80) --start;
+            const auto lead = static_cast<unsigned char>(pending[start]);
+            const size_t length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+            if (end - start < length) end = start;
+        }
+        if (!end) return;
+        const auto chunk = BytesToWide(pending.substr(0, end));
+        pending.erase(0, end);
+        result.output += chunk;
+        if (outputCallback)
+        {
+            outputCallback(chunk);
+            if (result.output.size() > 2 * DiagnosticLimit)
+                result.output.erase(0, result.output.size() - DiagnosticLimit);
+        }
+    };
     bool processRunning = true;
     bool cancellationSent = false;
     while (processRunning)
@@ -2770,16 +2706,12 @@ ProcessResult ProcessRunner::Run(
                 break;
             }
 
-            std::string chunk(buffer.data(), buffer.data() + bytesRead);
-            const std::wstring wideChunk = BytesToWide(chunk);
-            result.output += wideChunk;
-            if (outputCallback)
-            {
-                outputCallback(wideChunk);
-            }
+            consume(bytesRead);
+            if (!cancellationSent && cancelRequested.load()) break;
             available = 0;
         }
 
+        if (!cancellationSent && cancelRequested.load()) continue;
         const DWORD waitResult = WaitForSingleObject(process.Get(), 50);
         processRunning = waitResult == WAIT_TIMEOUT;
     }
@@ -2787,14 +2719,11 @@ ProcessResult ProcessRunner::Run(
     DWORD bytesRead = 0;
     while (ReadFile(readPipe.Get(), buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr) && bytesRead > 0)
     {
-        std::string chunk(buffer.data(), buffer.data() + bytesRead);
-        const std::wstring wideChunk = BytesToWide(chunk);
-        result.output += wideChunk;
-        if (outputCallback)
-        {
-            outputCallback(wideChunk);
-        }
+        consume(bytesRead);
     }
+    consume(0);
+    if (outputCallback && result.output.size() > DiagnosticLimit)
+        result.output.erase(0, result.output.size() - DiagnosticLimit);
 
     GetExitCodeProcess(process.Get(), &result.exitCode);
     if (result.cancelled)
@@ -2808,8 +2737,12 @@ std::optional<MediaDownloadJob> MediaMetadataService::Analyze(
     const std::wstring& url,
     const ExternalToolStatus& tools,
     const std::atomic_bool& cancelRequested,
-    std::wstring& errorMessage) const
+    std::wstring& errorMessage,
+    const MediaAuthentication& authentication,
+    MediaAuthenticationError& authenticationError) const
 {
+    authenticationError = MediaAuthenticationError::None;
+    errorMessage.clear();
     if (!SupportedPlatformRegistry::IsSupportedUrl(url))
     {
         errorMessage = L"Unsupported URL. Please enter a YouTube or SoundCloud link.";
@@ -2828,6 +2761,29 @@ std::optional<MediaDownloadJob> MediaMetadataService::Analyze(
         return std::nullopt;
     }
 
+    if (cancelRequested.load())
+    {
+        errorMessage = L"Analysis cancelled.";
+        return std::nullopt;
+    }
+    const bool authenticated = authentication.AppliesTo(url);
+    std::error_code stampError;
+    const auto stamp = std::filesystem::last_write_time(tools.ytDlpPath, stampError);
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto now = Clock::now();
+        cache_.remove_if([&](const auto& item) {
+            return item.expires <= now || stampError || item.extractor != tools.ytDlpPath ||
+                item.modified != stamp || (authenticated && item.job.url == url);
+        });
+        const auto hit = std::find_if(cache_.begin(), cache_.end(), [&](const auto& item) { return item.job.url == url; });
+        if (hit != cache_.end())
+        {
+            cache_.splice(cache_.begin(), cache_, hit);
+            return cache_.front().job;
+        }
+    }
+
     std::vector<std::wstring> arguments {
         L"--dump-single-json",
         L"--skip-download",
@@ -2835,6 +2791,7 @@ std::optional<MediaDownloadJob> MediaMetadataService::Analyze(
         L"--no-playlist"
     };
     AppendJavascriptRuntimeArguments(arguments, tools);
+    AppendMediaAuthenticationArguments(arguments, url, authentication);
     arguments.push_back(url);
 
     const ProcessResult result = processRunner_.Run(tools.ytDlpPath, arguments, cancelRequested, nullptr);
@@ -2846,11 +2803,19 @@ std::optional<MediaDownloadJob> MediaMetadataService::Analyze(
 
     if (result.exitCode != 0)
     {
-        errorMessage = FriendlyExternalToolMessage(result.output, L"Could not analyze this URL.");
+        authenticationError = ClassifyMediaAuthenticationError(result.output);
+        errorMessage = MediaAuthenticationFailureMessage(authenticationError, authentication.AppliesTo(url), authentication.browser);
+        if (errorMessage.empty()) errorMessage = FriendlyExternalToolMessage(result.output, L"Could not analyze this URL.");
         return std::nullopt;
     }
 
-    if (LooksLikeCollectionMetadata(result.output))
+    const auto data = ReadMetadata(result.output);
+    if (!data.is_object() || data.empty())
+    {
+        errorMessage = L"The downloader returned invalid metadata. Try analyzing the link again.";
+        return std::nullopt;
+    }
+    if (LooksLikeCollectionMetadata(data))
     {
         errorMessage = L"That link looks like a profile, channel, playlist, or collection. Please paste a direct YouTube video or SoundCloud track link.";
         return std::nullopt;
@@ -2858,50 +2823,75 @@ std::optional<MediaDownloadJob> MediaMetadataService::Analyze(
 
     MediaDownloadJob job;
     job.url = url;
+    if (authenticated) job.authentication = authentication;
     job.platform = SupportedPlatformRegistry::DetectPlatform(url);
-    job.title = JsonStringValue(result.output, L"title").value_or(L"Untitled media");
-    job.uploader = JsonStringValue(result.output, L"uploader").value_or(JsonStringValue(result.output, L"channel").value_or(L"Unknown"));
-    job.thumbnailUrl = JsonStringValue(result.output, L"thumbnail").value_or(L"");
-    const auto duration = JsonNumberValue(result.output, L"duration");
-    const double durationSeconds = duration.value_or(0.0);
-    job.durationSeconds = durationSeconds;
-    if (duration)
+    job.title = MetadataText(data, "title");
+    if (job.title.empty()) job.title = L"Untitled media";
+    job.uploader = MetadataText(data, "uploader");
+    if (job.uploader.empty()) job.uploader = MetadataText(data, "channel");
+    if (job.uploader.empty()) job.uploader = L"Unknown";
+    job.thumbnailUrl = MetadataText(data, "thumbnail");
+    job.duration = L"Unknown";
+    const auto duration = data.find("duration");
+    if (duration != data.end() && duration->is_number())
     {
-        job.duration = DurationLabel(*duration);
-    }
-    else
-    {
-        job.duration = L"Unknown";
-    }
-
-    const std::wstring vcodec = ToLower(JsonStringValue(result.output, L"vcodec").value_or(L""));
-    const bool hasVideoFormat = JsonHasVideoFormat(result.output);
-    job.maxVideoHeight = JsonMaxVideoHeight(result.output);
-    if (job.platform == MediaPlatform::SoundCloud)
-    {
-        job.mediaType = MediaType::Audio;
-    }
-    else if (hasVideoFormat || (!vcodec.empty() && vcodec != L"none"))
-    {
-        job.mediaType = MediaType::Video;
-    }
-    else if (vcodec == L"none")
-    {
-        job.mediaType = MediaType::Audio;
-    }
-    else
-    {
-        job.mediaType = job.platform == MediaPlatform::YouTube ? MediaType::Video : MediaType::Unknown;
+        const auto seconds = duration->get<double>();
+        if (seconds >= 0 && seconds < std::numeric_limits<int>::max())
+        {
+            job.durationSeconds = seconds;
+            job.duration = DurationLabel(seconds);
+        }
     }
 
-    if (!duration && job.mediaType == MediaType::Unknown)
+    bool hasVideo = false;
+    const auto examineFormat = [&](const MetadataJson& format) {
+        const auto codec = MetadataText(format, "vcodec");
+        if (codec.empty() || codec == L"none") return;
+        hasVideo = true;
+        const auto height = format.find("height");
+        if (height != format.end() && height->is_number())
+        {
+            const double pixels = height->get<double>();
+            if (pixels > 0 && pixels < std::numeric_limits<int>::max())
+                job.maxVideoHeight = std::max(job.maxVideoHeight, static_cast<int>(pixels + 0.5));
+        }
+    };
+    examineFormat(data);
+    const auto formats = data.find("formats");
+    if (formats != data.end() && formats->is_array())
+        for (const auto& format : *formats) examineFormat(format);
+    job.mediaType = job.platform == MediaPlatform::SoundCloud || (!hasVideo && MetadataText(data, "vcodec") == L"none")
+        ? MediaType::Audio : MediaType::Video;
+    if (cancelRequested.load())
     {
-        errorMessage = L"That link does not appear to be a direct downloadable media item. Please paste a YouTube video or SoundCloud track link.";
+        errorMessage = L"Analysis cancelled.";
         return std::nullopt;
     }
 
     job.status = MediaDownloadStatus::Ready;
+    // Keep only small public, on-demand previews. Never cache raw extractor
+    // output, session data, stream URLs, or failures. Hits do not extend TTL.
+    if (!authenticated && !stampError && job.durationSeconds > 0 && IsCacheableMetadata(data) &&
+        url.size() + job.title.size() + job.uploader.size() + job.thumbnailUrl.size() <= 16384)
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        cache_.remove_if([&](const auto& item) { return item.job.url == url; });
+        cache_.push_front({ job, Clock::now() + lifetime_, tools.ytDlpPath, stamp });
+        if (cache_.size() > 16) cache_.pop_back();
+    }
     return job;
+}
+
+void MediaMetadataService::ClearCache() const
+{
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    cache_.clear();
+}
+
+void MediaMetadataService::Invalidate(const std::wstring& url) const
+{
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    cache_.remove_if([&](const auto& item) { return item.job.url == url; });
 }
 
 ExternalToolStatus MediaDownloadService::CheckExternalTools() const
@@ -2909,68 +2899,81 @@ ExternalToolStatus MediaDownloadService::CheckExternalTools() const
     return externalToolService_.CheckTools();
 }
 
-std::wstring MediaDownloadService::SelectAutomaticH264Encoder(
-    const ExternalToolStatus& tools,
-    const std::atomic_bool& cancelRequested) const
+namespace
 {
-    {
-        std::lock_guard<std::mutex> lock(encoderCacheMutex_);
-        if (automaticEncoderCached_)
-        {
-            return automaticEncoder_;
-        }
-    }
+struct EncoderProbe
+{
+    std::timed_mutex mutex;
+    std::filesystem::path path;
+    std::filesystem::file_time_type modified {};
+    std::chrono::steady_clock::time_point expires {};
+    std::wstring encoder;
+};
 
-    if (!tools.ffmpegFound || cancelRequested.load())
-    {
-        return L"libx264";
-    }
+// Download, compression and timeline export use the same FFmpeg installation.
+EncoderProbe sharedProbe;
+}
 
-    std::wstring selectedEncoder = L"libx264";
-    for (const std::wstring& candidate : { L"h264_nvenc", L"h264_qsv", L"h264_amf" })
-    {
-        const ProcessResult testResult = processRunner_.Run(
-            tools.ffmpegPath,
-            {
-                L"-hide_banner", L"-loglevel", L"error",
-                L"-f", L"lavfi",
-                L"-i", L"color=c=black:s=256x256:d=0.1",
-                L"-frames:v", L"1",
-                L"-an",
-                L"-c:v", candidate,
-                L"-pix_fmt", L"yuv420p",
-                L"-f", L"null",
-                L"NUL"
-            },
-            cancelRequested,
-            nullptr);
+std::wstring ProcessRunner::SelectH264Encoder(
+    const ExternalToolStatus& tools, const std::atomic_bool& cancelRequested) const
+{
+    if (!tools.ffmpegFound || cancelRequested.load()) return L"libx264";
+    auto& probe = sharedProbe;
+    std::unique_lock<std::timed_mutex> lock(probe.mutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50)))
+        if (cancelRequested.load()) return L"libx264";
+    if (cancelRequested.load()) return L"libx264";
 
-        if (testResult.cancelled || cancelRequested.load())
+    std::error_code error;
+    const auto stamp = std::filesystem::last_write_time(tools.ffmpegPath, error);
+    if (!error && probe.path == tools.ffmpegPath && probe.modified == stamp &&
+        std::chrono::steady_clock::now() < probe.expires)
+        return probe.encoder;
+
+    std::wstring selected = L"libx264";
+    for (const wchar_t* candidate : { L"h264_nvenc", L"h264_qsv", L"h264_amf" })
+    {
+        const auto test = Run(tools.ffmpegPath, {
+            L"-hide_banner", L"-loglevel", L"error", L"-nostdin",
+            L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:d=0.1",
+            L"-frames:v", L"1", L"-an", L"-c:v", candidate,
+            L"-pix_fmt", L"yuv420p", L"-f", L"null", L"NUL"
+        }, cancelRequested, {});
+        if (test.cancelled || cancelRequested.load()) return L"libx264";
+        if (test.exitCode == 0)
         {
-            return L"libx264";
-        }
-        if (testResult.exitCode == 0)
-        {
-            selectedEncoder = candidate;
+            selected = candidate;
             break;
         }
     }
-
+    if (!error)
     {
-        std::lock_guard<std::mutex> lock(encoderCacheMutex_);
-        automaticEncoder_ = selectedEncoder;
-        automaticEncoderCached_ = true;
+        probe.path = tools.ffmpegPath;
+        probe.modified = stamp;
+        probe.encoder = selected;
+        // A busy GPU can temporarily fail all probes.
+        probe.expires = std::chrono::steady_clock::now() +
+            (selected == L"libx264" ? std::chrono::minutes(1) : std::chrono::minutes(30));
     }
-    return selectedEncoder;
+    return selected;
+}
+
+void ProcessRunner::InvalidateH264Encoder(const ExternalToolStatus& tools, const std::wstring& failedEncoder)
+{
+    std::lock_guard<std::timed_mutex> lock(sharedProbe.mutex);
+    if (sharedProbe.path == tools.ffmpegPath && sharedProbe.encoder == failedEncoder)
+        sharedProbe.expires = {};
 }
 
 std::optional<MediaDownloadJob> MediaDownloadService::Analyze(
     const std::wstring& url,
     const std::atomic_bool& cancelRequested,
-    std::wstring& errorMessage) const
+    std::wstring& errorMessage,
+    const MediaAuthentication& authentication,
+    MediaAuthenticationError& authenticationError) const
 {
     const ExternalToolStatus tools = CheckExternalTools();
-    return metadataService_.Analyze(url, tools, cancelRequested, errorMessage);
+    return metadataService_.Analyze(url, tools, cancelRequested, errorMessage, authentication, authenticationError);
 }
 
 MediaDownloadJob MediaDownloadService::AnalyzeMusic(
@@ -2997,7 +3000,7 @@ MediaDownloadJob MediaDownloadService::AnalyzeMusic(
         return job;
     }
 
-    if (auto analysis = AnalyzeMusicFromAudioSample(job.url, tools, processRunner_, cancelRequested, job.durationSeconds))
+    if (auto analysis = AnalyzeMusicFromAudioSample(job.url, tools, processRunner_, cancelRequested, job.durationSeconds, job.authentication))
     {
         if (!analysis->musicalKey.empty())
         {
@@ -3028,7 +3031,17 @@ MediaDownloadJob MediaDownloadService::Download(
     const std::atomic_bool& cancelRequested,
     const ProgressCallback& progressCallback) const
 {
-    const ExternalToolStatus tools = CheckExternalTools();
+    return Download(std::move(job), options, cancelRequested, progressCallback, CheckExternalTools());
+}
+
+MediaDownloadJob MediaDownloadService::Download(
+    MediaDownloadJob job,
+    const MediaDownloadOptions& options,
+    const std::atomic_bool& cancelRequested,
+    const ProgressCallback& progressCallback,
+    const ExternalToolStatus& tools) const
+{
+    job.authenticationError = MediaAuthenticationError::None;
     const std::wstring missingTools = JoinMissingToolsMessage(tools);
     if (!missingTools.empty())
     {
@@ -3083,19 +3096,20 @@ MediaDownloadJob MediaDownloadService::Download(
     job.outputFilePath = ResolveConflict(requestedPath);
 
     const bool movOutput = options.outputFormat == MediaOutputFormat::Mov;
-    const std::filesystem::path movSourcePath = MovSourcePath(job.outputFilePath);
-    if (movOutput)
+    DownloadWorkspace workspace(options.outputFolder);
+    if (workspace.path.empty())
     {
-        RemoveFileIfPresent(movSourcePath);
+        job.status = MediaDownloadStatus::Failed;
+        job.errorMessage = L"Could not create a temporary folder in the download destination.";
+        return job;
     }
-
-    std::filesystem::path outputTemplate = movOutput
-        ? movSourcePath.parent_path() / (movSourcePath.stem().wstring() + L".%(ext)s")
-        : job.outputFilePath.parent_path() / (job.outputFilePath.stem().wstring() + L".%(ext)s");
-
-    const std::filesystem::path downloadArtifactPath =
-        movOutput ? movSourcePath : job.outputFilePath;
-    const std::wstring downloadArtifactStem = downloadArtifactPath.stem().wstring();
+    std::filesystem::path downloadedPath = workspace.path /
+        (movOutput ? std::wstring(L"media.mkv") : L"media" + ExtensionFor(options.outputFormat));
+    std::wstring outputTemplate = (workspace.path / L"media.").wstring();
+    // yt-dlp interprets percent signs anywhere in the template, including the folder.
+    for (size_t i = 0; (i = outputTemplate.find(L'%', i)) != std::wstring::npos; i += 2)
+        outputTemplate.insert(i, 1, L'%');
+    outputTemplate += L"%(ext)s";
 
     std::vector<std::wstring> arguments {
         L"--no-playlist",
@@ -3104,7 +3118,7 @@ MediaDownloadJob MediaDownloadService::Download(
         L"--ffmpeg-location",
         tools.ffmpegPath.parent_path().wstring(),
         L"-o",
-        outputTemplate.wstring()
+        outputTemplate
     };
 
     if (IsVideoOutputFormat(options.outputFormat))
@@ -3132,6 +3146,7 @@ MediaDownloadJob MediaDownloadService::Download(
     }
 
     AppendJavascriptRuntimeArguments(arguments, tools);
+    AppendMediaAuthenticationArguments(arguments, job.url, job.authentication);
     arguments.push_back(job.url);
 
     job.status = MediaDownloadStatus::Downloading;
@@ -3148,27 +3163,27 @@ MediaDownloadJob MediaDownloadService::Download(
         [&](const std::wstring& output)
         {
             ytDlpProgressText += output;
-            bool progressChanged = false;
+            const auto lastStatus = job.status;
+            const auto lastProgress = job.progress;
+            const auto lastSpeed = job.speed;
+            const auto lastEta = job.eta;
+            size_t lineStart = 0;
             size_t lineEnd = ytDlpProgressText.find_first_of(L"\r\n");
             while (lineEnd != std::wstring::npos)
             {
-                ParseProgressText(ytDlpProgressText.substr(0, lineEnd), job);
-                progressChanged = true;
-                const size_t nextLine = ytDlpProgressText.find_first_not_of(L"\r\n", lineEnd);
-                if (nextLine == std::wstring::npos)
-                {
-                    ytDlpProgressText.clear();
-                    break;
-                }
-                ytDlpProgressText.erase(0, nextLine);
-                lineEnd = ytDlpProgressText.find_first_of(L"\r\n");
+                if (lineEnd > lineStart)
+                    ParseProgressText(ytDlpProgressText.substr(lineStart, lineEnd - lineStart), job);
+                lineStart = lineEnd + 1;
+                lineEnd = ytDlpProgressText.find_first_of(L"\r\n", lineStart);
             }
+            ytDlpProgressText.erase(0, lineStart);
 
             if (ytDlpProgressText.size() > 8192)
             {
                 ytDlpProgressText.erase(0, ytDlpProgressText.size() - 4096);
             }
-            if (progressChanged && progressCallback)
+            if (progressCallback && (lastStatus != job.status || lastProgress != job.progress ||
+                lastSpeed != job.speed || lastEta != job.eta))
             {
                 progressCallback(job);
             }
@@ -3176,10 +3191,6 @@ MediaDownloadJob MediaDownloadService::Download(
 
     if (result.cancelled)
     {
-        RemovePartialDownloadArtifacts(
-            job.outputFilePath.parent_path(),
-            downloadArtifactStem,
-            downloadArtifactPath);
         job.status = MediaDownloadStatus::Cancelled;
         job.errorMessage = L"Download cancelled.";
         return job;
@@ -3187,33 +3198,17 @@ MediaDownloadJob MediaDownloadService::Download(
 
     if (result.exitCode != 0)
     {
-        RemovePartialDownloadArtifacts(
-            job.outputFilePath.parent_path(),
-            downloadArtifactStem,
-            downloadArtifactPath);
+        metadataService_.Invalidate(job.url);
         job.status = MediaDownloadStatus::Failed;
-        job.errorMessage = FriendlyExternalToolMessage(result.output, L"Download failed.");
+        job.authenticationError = ClassifyMediaAuthenticationError(result.output);
+        job.errorMessage = MediaAuthenticationFailureMessage(job.authenticationError, job.authentication.AppliesTo(job.url), job.authentication.browser);
+        if (job.errorMessage.empty()) job.errorMessage = FriendlyExternalToolMessage(result.output, L"Download failed.");
         return job;
     }
 
-    std::filesystem::path downloadedPath = movOutput ? movSourcePath : job.outputFilePath;
-    if (!movOutput && !std::filesystem::exists(downloadedPath))
+    if (!std::filesystem::is_regular_file(downloadedPath))
     {
-        const std::filesystem::path fallbackPath = job.outputFilePath.parent_path() /
-            (job.outputFilePath.stem().wstring() + ExtensionFor(options.outputFormat));
-        if (std::filesystem::exists(fallbackPath))
-        {
-            job.outputFilePath = fallbackPath;
-            downloadedPath = fallbackPath;
-        }
-    }
-
-    if (!std::filesystem::exists(downloadedPath))
-    {
-        RemovePartialDownloadArtifacts(
-            job.outputFilePath.parent_path(),
-            downloadArtifactStem,
-            downloadArtifactPath);
+        metadataService_.Invalidate(job.url);
         job.status = MediaDownloadStatus::Failed;
         job.errorMessage = L"The download finished, but the output file could not be found.";
         return job;
@@ -3230,7 +3225,6 @@ MediaDownloadJob MediaDownloadService::Download(
 
         if (cancelRequested.load())
         {
-            RemoveFileIfPresent(downloadedPath);
             job.status = MediaDownloadStatus::Cancelled;
             job.errorMessage = L"Download cancelled.";
             return job;
@@ -3241,10 +3235,7 @@ MediaDownloadJob MediaDownloadService::Download(
             !compatibility.audioCompatible;
         if (requiresCompatibilityPass)
         {
-            const std::filesystem::path convertedPath = movOutput
-                ? job.outputFilePath
-                : CompatibilityOutputPath(job.outputFilePath);
-            RemoveFileIfPresent(convertedPath);
+            const auto convertedPath = workspace.path / (movOutput ? L"compatible.mov" : L"compatible.mp4");
 
             job.status = MediaDownloadStatus::Converting;
             job.editorCompatibilityPass = true;
@@ -3258,7 +3249,7 @@ MediaDownloadJob MediaDownloadService::Download(
 
             const std::wstring selectedEncoder = compatibility.videoCompatible
                 ? L"copy"
-                : SelectAutomaticH264Encoder(tools, cancelRequested);
+                : processRunner_.SelectH264Encoder(tools, cancelRequested);
             auto runCompatibilityPass = [&](const std::wstring& encoder)
             {
                 std::wstring ffmpegProgressText;
@@ -3293,6 +3284,7 @@ MediaDownloadJob MediaDownloadService::Download(
                 !cancelRequested.load() &&
                 (conversionResult.exitCode != 0 || !std::filesystem::exists(convertedPath)))
             {
+                ProcessRunner::InvalidateH264Encoder(tools, selectedEncoder);
                 RemoveFileIfPresent(convertedPath);
                 job.progress = 0.0;
                 job.speed.clear();
@@ -3306,8 +3298,6 @@ MediaDownloadJob MediaDownloadService::Download(
 
             if (conversionResult.cancelled)
             {
-                RemoveFileIfPresent(convertedPath);
-                RemoveFileIfPresent(downloadedPath);
                 job.status = MediaDownloadStatus::Cancelled;
                 job.errorMessage = L"Download cancelled.";
                 return job;
@@ -3315,8 +3305,6 @@ MediaDownloadJob MediaDownloadService::Download(
 
             if (conversionResult.exitCode != 0 || !std::filesystem::exists(convertedPath))
             {
-                RemoveFileIfPresent(convertedPath);
-                RemoveFileIfPresent(downloadedPath);
                 job.status = MediaDownloadStatus::Failed;
                 job.errorMessage = FriendlyExternalToolMessage(
                     conversionResult.output,
@@ -3324,21 +3312,34 @@ MediaDownloadJob MediaDownloadService::Download(
                 return job;
             }
 
-            if (movOutput)
+            downloadedPath = convertedPath;
+        }
+    }
+
+    for (int attempt = 0; ; ++attempt)
+    {
+        if (cancelRequested.load())
+        {
+            job.status = MediaDownloadStatus::Cancelled;
+            job.errorMessage = L"Download cancelled.";
+            return job;
+        }
+        if (MoveFileExW(downloadedPath.c_str(), job.outputFilePath.c_str(), MOVEFILE_WRITE_THROUGH)) break;
+        const DWORD error = GetLastError();
+        if (attempt < 8 && (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS))
+        {
+            const auto next = ResolveConflict(requestedPath);
+            if (next != job.outputFilePath)
             {
-                RemoveFileIfPresent(downloadedPath);
-            }
-            else if (!MoveFileExW(
-                convertedPath.c_str(),
-                job.outputFilePath.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            {
-                RemoveFileIfPresent(convertedPath);
-                job.status = MediaDownloadStatus::Failed;
-                job.errorMessage = L"The compatible MP4 was created, but Windows could not replace the downloaded file.";
-                return job;
+                job.outputFilePath = next;
+                continue;
             }
         }
+        job.status = MediaDownloadStatus::Failed;
+        job.outputFilePath = downloadedPath;
+        job.errorMessage = L"Could not move the finished file. It is available at " + downloadedPath.wstring();
+        workspace.path.clear(); // Keep the completed file for manual recovery.
+        return job;
     }
 
     job.progress = 1.0;

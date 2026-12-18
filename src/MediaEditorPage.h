@@ -46,6 +46,7 @@ public:
 
     HWND WindowHandle() const;
     bool IsBusy() const;
+    bool HasOpenProject() const;
 
 private:
     class Impl;

@@ -1,14 +1,31 @@
 {
-  "latestVersion": "0.9.0",
-  "downloadUrl": "https://github.com/Rexarater/rex-toolkit/releases/download/v0.9.0/RexsToolkit_v0.9.0.zip",
+  "latestVersion": "0.10.0",
+  "highlights.0.9.0": [
+    "Tune your sound with the new Equalizer, headphone profiles and presets for each audio output.",
+    "Download MOV videos for editing or convert a download for better compatibility.",
+    "Choose fonts in the photo editor and customize the edge glow with your highlight color."
+  ],
+  "downloadUrl": "https://github.com/Rexarater/rex-toolkit/releases/download/v0.10.0/RexsToolkit_v0.10.0.zip",
   "releaseNotes": [
-    "Added a new Equalizer tool with sound presets, graphic and parametric editing, per-output profiles, clipping protection, tray controls, and optional AutoEq headphone profiles.",
-    "Includes guided Equalizer APO setup for system-wide audio processing. The complete Windows bundle includes the official Equalizer APO installer and preserves existing configurations.",
-    "Added editor-compatible MOV downloads and an optional compatibility conversion for downloaded videos.",
-    "Added font selection to the photo editor''s Text tool.",
-    "Cleaned up settings.",
-    "Added a setting in General for beta features.",
-    "Made the selected highlight color control the border edge glow color.",
-    "Updated yt-dlp and bundled QuickJS-NG for current media extraction requirements."
-  ]
+    "Added the Security Center for monitoring sign-ins, system protection, startup changes, network activity, and activity while you were away.",
+    "Added the Appearance Studio with customizable themes, accent colors, backgrounds, surface styling, saved appearance presets, and live previews.",
+    "Redesigned Settings with a cleaner layout and expanded customization options.",
+    "Improved Favorites with drag-and-drop reordering and customizable card layouts.",
+    "Improved Reminders with redesigned notification banners and quick actions.",
+    "Improved update reliability with download verification, automatic rollback, and a What's New window.",
+    "Improved performance, refined visuals, and fixed various bugs throughout the app."
+  ],
+  "releaseFeatures": [
+    "Security Center",
+    "Appearance Studio"
+  ],
+  "releaseGreeting": "Happy Holidays",
+  "releaseSignature": "- Rex",
+  "highlights.0.10.0": [
+    "Review sign-ins, system protection, startup changes and network activity in Security Center.",
+    "Personalize your toolkit with Appearance Studio, saved presets and live previews.",
+    "Drag to reorder Favorites and choose how many tools appear per row.",
+    "Complete or snooze reminders directly from their banners."
+  ],
+  "sha256": "040E65024D160C22F7E64BA1EDED6CD8C56633A6FF4876DAADCB7D7B560AA71C"
 }

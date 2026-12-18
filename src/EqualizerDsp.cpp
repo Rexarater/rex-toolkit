@@ -406,7 +406,7 @@ bool ProfileFromJson(const Json& json, EqualizerProfile& profile, std::wstring& 
     {
         if (!json.is_object() || json.value("format", std::string {}) != "rex-equalizer-profile")
         {
-            errorMessage = L"This is not a Rex Equalizer profile.";
+            errorMessage = L"This is not a Equalizer profile.";
             return false;
         }
         const int version = json.value("schemaVersion", 0);
@@ -954,7 +954,7 @@ EqualizerProfile AutoEqService::OptimizeMeasurement(
     profile.name = name.empty() ? L"Custom measurement" : name;
     profile.preferenceProfileId = L"balanced";
     profile.targetCurveId = L"balanced";
-    profile.source = L"Imported measurement; native Rex AutoEq-style optimizer";
+    profile.source = L"Imported measurement; native AutoEq-style optimizer";
     profile.profileVersion = L"native-1";
     int id = 1;
     for (double frequency : frequencies)

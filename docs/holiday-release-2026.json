@@ -1,0 +1,14 @@
+{
+  "releaseNotes": [
+    "Added the Security Center for monitoring sign-ins, system protection, startup changes, network activity, and activity while you were away.",
+    "Added the Appearance Studio with customizable themes, accent colors, backgrounds, surface styling, saved appearance presets, and live previews.",
+    "Redesigned Settings with a cleaner layout and expanded customization options.",
+    "Improved Favorites with drag-and-drop reordering and customizable card layouts.",
+    "Improved Reminders with redesigned notification banners and quick actions.",
+    "Improved update reliability with download verification, automatic rollback, and a What's New window.",
+    "Improved performance, refined visuals, and fixed various bugs throughout the app."
+  ],
+  "releaseFeatures": ["Security Center", "Appearance Studio"],
+  "releaseGreeting": "Happy Holidays",
+  "releaseSignature": "- Rex"
+}

@@ -394,5 +394,5 @@ public:
         bool enabled,
         const std::filesystem::path& executablePath,
         std::wstring& errorMessage) const;
-    bool IsMediaEditorContextMenuEnabled() const;
+    bool IsMediaEditorContextMenuEnabled(const std::filesystem::path& executable, bool& partial) const;
 };

@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -58,156 +60,175 @@ unsigned long long StableHash(const std::wstring& value)
     return hash;
 }
 
-std::uintmax_t PathSize(const std::filesystem::path& path)
+bool IsLocalDirectory(const std::filesystem::path& directory)
 {
-    std::error_code error;
-    const std::filesystem::file_status status = std::filesystem::symlink_status(path, error);
-    if (error || std::filesystem::is_symlink(status))
-    {
-        return 0;
-    }
-    if (std::filesystem::is_regular_file(status))
-    {
-        const std::uintmax_t size = std::filesystem::file_size(path, error);
-        return error ? 0 : size;
-    }
-    if (!std::filesystem::is_directory(status))
-    {
-        return 0;
-    }
-
-    std::uintmax_t total = 0;
-    std::filesystem::recursive_directory_iterator iterator(
-        path,
-        std::filesystem::directory_options::skip_permission_denied,
-        error);
-    const std::filesystem::recursive_directory_iterator end;
-    while (!error && iterator != end)
-    {
-        const std::filesystem::file_status childStatus = iterator->symlink_status(error);
-        if (!error && std::filesystem::is_regular_file(childStatus))
-        {
-            const std::uintmax_t size = iterator->file_size(error);
-            if (!error && size <= std::numeric_limits<std::uintmax_t>::max() - total)
-            {
-                total += size;
-            }
-        }
-        error.clear();
-        iterator.increment(error);
-    }
-    return total;
+    const DWORD attributes = GetFileAttributesW(directory.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
-CacheMaintenanceReport RemoveOwnedDirectoryContents(const std::filesystem::path& directory)
+enum class CleanupScope { Owned, TemporaryRoot, AppRoot, UpdateWorkspace };
+
+bool IsUpdateToken(std::wstring_view token)
 {
-    CacheMaintenanceReport report;
-    std::error_code error;
-    if (!std::filesystem::is_directory(directory, error))
+    if (token.size() != 38 || token.front() != L'{' || token.back() != L'}') return false;
+    for (size_t i = 1; i < 37; ++i)
     {
-        return report;
+        if (i == 9 || i == 14 || i == 19 || i == 24)
+        {
+            if (token[i] != L'-') return false;
+        }
+        else if (std::wstring_view(L"0123456789abcdefABCDEF").find(token[i]) == std::wstring_view::npos)
+            return false;
+    }
+    return true;
+}
+
+// Only reclaim abandoned updater workspaces with a known layout. In particular,
+// never infer that a backup is disposable just because it is old.
+bool StaleUpdateFolder(const std::filesystem::path& path, std::wstring_view name, bool appRoot,
+    const std::filesystem::path& appDirectory)
+{
+    constexpr std::wstring_view appPrefix = L".rex-update-";
+    constexpr std::wstring_view tempPrefix = L"RexToolkitUpdate-";
+    constexpr std::wstring_view oldPrefix = L"RexToolkitUpdate_";
+    constexpr std::wstring_view extractPrefix = L"RexToolkitUpdateExtract_";
+    const auto prefix = appRoot ? appPrefix : tempPrefix;
+    const bool old = !appRoot && name.rfind(oldPrefix, 0) == 0;
+    const bool extract = !appRoot && name.rfind(extractPrefix, 0) == 0;
+    if (!old && !extract && name.rfind(prefix, 0) != 0) return false;
+    const auto token = name.substr(old ? oldPrefix.size() : extract ? extractPrefix.size() : prefix.size());
+    if (old)
+    {
+        if (token.empty() || token.size() > 10 || token.find_first_not_of(L"0123456789") != token.npos) return false;
+    }
+    else if (extract)
+    {
+        if (token.size() != 32 || token.find_first_not_of(L"0123456789abcdefABCDEF") != token.npos) return false;
+    }
+    else if (!IsUpdateToken(token)) return false;
+
+    if (!IsLocalDirectory(path)) return false;
+    std::error_code error;
+    const auto modified = std::filesystem::last_write_time(path, error);
+    if (error || modified > std::filesystem::file_time_type::clock::now() - std::chrono::hours(24)) return false;
+    if (!old && !extract)
+    {
+        HANDLE active = OpenEventW(SYNCHRONIZE, FALSE, (L"Local\\RexUpdateStop-" + std::wstring(token)).c_str());
+        if (active) { CloseHandle(active); return false; }
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
     }
 
-    std::filesystem::directory_iterator iterator(
-        directory,
-        std::filesystem::directory_options::skip_permission_denied,
-        error);
-    const std::filesystem::directory_iterator end;
-    while (!error && iterator != end)
+    bool backup = false, disposable = false;
+    for (std::filesystem::directory_iterator it(path, error), end; !error && it != end; it.increment(error))
     {
-        const std::filesystem::path path = iterator->path();
-        const std::uintmax_t bytes = PathSize(path);
-        const std::filesystem::file_status status = iterator->symlink_status(error);
-        if (error)
+        const auto& child = it->path();
+        const auto file = child.filename().wstring();
+        const DWORD attributes = GetFileAttributesW(child.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (appRoot)
+        {
+            if (directory && file == L"new") continue;
+            if (directory && file == L"backup") { backup = true; continue; }
+            if (!directory && file == L"cleanup-ok" && it->file_size(error) == token.size() && !error)
+            {
+                std::wifstream marker(child);
+                std::wstring value;
+                if (!(marker >> value) || value != token) return false;
+                disposable = true;
+                continue;
+            }
+            return false; // Includes pending recovery and unknown files.
+        }
+        if (extract)
+        {
+            constexpr std::wstring_view release = L"RexsToolkit_v";
+            if (!directory || file.rfind(release, 0) != 0 || file.size() <= release.size() ||
+                file.find_first_not_of(L"0123456789.", release.size()) != file.npos ||
+                !std::filesystem::is_regular_file(child / L"RexToolkit.exe", error) || error) return false;
+            if (!appDirectory.empty() && (std::filesystem::equivalent(child, appDirectory, error) || error))
+                return false;
+            for (std::filesystem::directory_iterator part(child, error), last; !error && part != last; part.increment(error))
+            {
+                const auto item = part->path().filename();
+                if (item != L"RexToolkit.exe" && item != L"THIRD_PARTY_LICENSES.md" && item != L"assets" &&
+                    item != L"tools" && item != L"docs") return false;
+            }
+            if (error) return false;
+        }
+        else if (directory) return false;
+        else if (old)
+        {
+            if (file != L"RexsToolkitUpdate.zip" && file != L"install_rex_toolkit_update.ps1" &&
+                file != L"install_rex_toolkit_update.log") return false;
+        }
+        else if (file != L"release.zip" && file != L"install.ps1" && file != L"error.txt") return false;
+    }
+    return !error && (!backup || disposable);
+}
+
+// Delete and account for each entry in one traversal. A junction or symlink
+// inside a scratch folder must never lead cleanup into another directory.
+CacheMaintenanceReport RemoveOwnedDirectoryContents(
+    const std::filesystem::path& directory, CleanupScope scope = CleanupScope::Owned,
+    const std::filesystem::path& appDirectory = {})
+{
+    CacheMaintenanceReport report;
+    if (!IsLocalDirectory(directory)) return report;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
+    {
+        const auto& path = it->path();
+        if (scope == CleanupScope::TemporaryRoot || scope == CleanupScope::AppRoot)
+        {
+            const auto name = path.filename().wstring();
+            const bool legacyScratch = scope == CleanupScope::TemporaryRoot &&
+                (name.rfind(L"RexToolkitAudio_", 0) == 0 || name.rfind(L"RexToolkitVideoCompression_", 0) == 0);
+            if (!legacyScratch && !StaleUpdateFolder(path, name, scope == CleanupScope::AppRoot, appDirectory)) continue;
+        }
+        if (scope == CleanupScope::UpdateWorkspace && path.filename() == L"cleanup-ok") continue;
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES)
         {
             ++report.errors;
-            error.clear();
-            iterator.increment(error);
             continue;
         }
+        if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 
-        std::error_code removeError;
-        if (std::filesystem::is_directory(status))
+        std::error_code entryError;
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY)
         {
-            const std::uintmax_t removed = std::filesystem::remove_all(path, removeError);
-            if (!removeError && removed > 0)
+            const auto contents = RemoveOwnedDirectoryContents(path,
+                scope == CleanupScope::AppRoot ? CleanupScope::UpdateWorkspace : CleanupScope::Owned);
+            report.Merge(contents);
+            if (contents.errors) continue;
+            if (scope == CleanupScope::AppRoot)
             {
-                ++report.removedDirectories;
-                report.reclaimedBytes += bytes;
+                const auto marker = path / L"cleanup-ok";
+                const auto bytes = std::filesystem::file_size(marker, entryError);
+                if (!entryError && std::filesystem::remove(marker, entryError))
+                {
+                    ++report.examinedFiles;
+                    ++report.removedFiles;
+                    report.reclaimedBytes += bytes;
+                }
             }
+            if (std::filesystem::remove(path, entryError)) ++report.removedDirectories;
         }
         else
         {
             ++report.examinedFiles;
-            if (std::filesystem::remove(path, removeError))
+            const auto bytes = it->file_size(entryError);
+            if (!entryError && std::filesystem::remove(path, entryError))
             {
                 ++report.removedFiles;
                 report.reclaimedBytes += bytes;
             }
         }
-        if (removeError)
-        {
-            ++report.errors;
-        }
-        iterator.increment(error);
+        if (entryError) ++report.errors;
     }
-    if (error)
-    {
-        ++report.errors;
-    }
-    return report;
-}
-
-CacheMaintenanceReport RemoveLegacyTemporaryEntries(const std::filesystem::path& temporaryDirectory)
-{
-    CacheMaintenanceReport report;
-    std::error_code error;
-    std::filesystem::directory_iterator iterator(
-        temporaryDirectory,
-        std::filesystem::directory_options::skip_permission_denied,
-        error);
-    const std::filesystem::directory_iterator end;
-    while (!error && iterator != end)
-    {
-        const std::wstring name = iterator->path().filename().wstring();
-        const bool legacyAudio = name.rfind(L"RexToolkitAudio_", 0) == 0;
-        const bool legacyCompression = name.rfind(L"RexToolkitVideoCompression_", 0) == 0;
-        if (legacyAudio || legacyCompression)
-        {
-            const std::filesystem::path path = iterator->path();
-            const std::uintmax_t bytes = PathSize(path);
-            const std::filesystem::file_status status = iterator->symlink_status(error);
-            std::error_code removeError;
-            if (!error && std::filesystem::is_directory(status))
-            {
-                const std::uintmax_t removed = std::filesystem::remove_all(path, removeError);
-                if (!removeError && removed > 0)
-                {
-                    ++report.removedDirectories;
-                    report.reclaimedBytes += bytes;
-                }
-            }
-            else if (!error)
-            {
-                ++report.examinedFiles;
-                if (std::filesystem::remove(path, removeError))
-                {
-                    ++report.removedFiles;
-                    report.reclaimedBytes += bytes;
-                }
-            }
-            if (error || removeError)
-            {
-                ++report.errors;
-                error.clear();
-            }
-        }
-        iterator.increment(error);
-    }
-    if (error)
-    {
-        ++report.errors;
-    }
+    if (error) ++report.errors;
     return report;
 }
 
@@ -222,14 +243,14 @@ CacheMaintenanceReport MigrateLegacyAnimeArtwork()
 
     const std::filesystem::path legacy = appData / L"RexsToolkit" / L"anime_covers";
     std::error_code error;
-    if (!std::filesystem::is_directory(legacy, error))
+    if (!IsLocalDirectory(legacy))
     {
         return report;
     }
 
     const std::filesystem::path destination = CacheManager::AnimeArtworkDirectory();
     std::filesystem::create_directories(destination, error);
-    if (error)
+    if (error || !IsLocalDirectory(destination))
     {
         ++report.errors;
         return report;
@@ -383,104 +404,64 @@ CacheMaintenanceReport CacheManager::PruneDirectory(
 {
     CacheMaintenanceReport report;
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error))
+    if (!IsLocalDirectory(directory))
     {
         return report;
     }
 
     std::vector<CacheFile> files;
     std::uintmax_t totalBytes = 0;
-    std::filesystem::directory_iterator iterator(
-        directory,
-        std::filesystem::directory_options::skip_permission_denied,
-        error);
-    const std::filesystem::directory_iterator end;
-    while (!error && iterator != end)
-    {
-        const std::filesystem::file_status status = iterator->symlink_status(error);
-        if (!error && std::filesystem::is_regular_file(status))
-        {
-            CacheFile file;
-            file.path = iterator->path();
-            file.bytes = iterator->file_size(error);
-            if (!error)
-            {
-                file.modified = iterator->last_write_time(error);
-            }
-            if (!error)
-            {
-                ++report.examinedFiles;
-                files.push_back(file);
-                if (file.bytes <= std::numeric_limits<std::uintmax_t>::max() - totalBytes)
-                {
-                    totalBytes += file.bytes;
-                }
-            }
-        }
-        if (error)
-        {
-            ++report.errors;
-            error.clear();
-        }
-        iterator.increment(error);
-    }
-    if (error)
-    {
-        ++report.errors;
-    }
-
     const auto now = std::filesystem::file_time_type::clock::now();
-    for (CacheFile& file : files)
+    const auto evict = [&](const CacheFile& file)
     {
-        if (now - file.modified <= policy.maxAge)
-        {
-            continue;
-        }
         std::error_code removeError;
         if (std::filesystem::remove(file.path, removeError))
         {
             ++report.removedFiles;
             report.reclaimedBytes += file.bytes;
-            totalBytes = file.bytes <= totalBytes ? totalBytes - file.bytes : 0;
-            file.bytes = 0;
         }
-        else if (removeError)
+        if (removeError) ++report.errors;
+        return !removeError; // A file removed concurrently also frees space.
+    };
+
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
+    {
+        std::error_code entryError;
+        if (std::filesystem::is_regular_file(it->symlink_status(entryError)))
         {
-            ++report.errors;
+            CacheFile file;
+            file.path = it->path();
+            file.bytes = it->file_size(entryError);
+            if (!entryError) file.modified = it->last_write_time(entryError);
+            if (!entryError)
+            {
+                ++report.examinedFiles;
+                const bool expired = now - file.modified > policy.maxAge;
+                if (expired && evict(file)) continue;
+                totalBytes += std::min(file.bytes, std::numeric_limits<std::uintmax_t>::max() - totalBytes);
+                // Count locked expired files against the budget, but don't retry them.
+                if (!expired && file.bytes) files.push_back(std::move(file));
+            }
         }
+        if (entryError) ++report.errors;
     }
+    if (error) ++report.errors;
+    if (totalBytes <= policy.maxBytes) return report;
 
     std::sort(files.begin(), files.end(), [](const CacheFile& left, const CacheFile& right)
     {
+        if (left.modified == right.modified) return left.path < right.path;
         return left.modified < right.modified;
     });
-    for (CacheFile& file : files)
+    for (const auto& file : files)
     {
-        if (totalBytes <= policy.maxBytes)
-        {
-            break;
-        }
-        if (file.bytes == 0)
-        {
-            continue;
-        }
-        std::error_code removeError;
-        if (std::filesystem::remove(file.path, removeError))
-        {
-            ++report.removedFiles;
-            report.reclaimedBytes += file.bytes;
-            totalBytes = file.bytes <= totalBytes ? totalBytes - file.bytes : 0;
-            file.bytes = 0;
-        }
-        else if (removeError)
-        {
-            ++report.errors;
-        }
+        if (totalBytes <= policy.maxBytes) break;
+        if (evict(file)) totalBytes -= file.bytes;
     }
     return report;
 }
 
-CacheMaintenanceReport CacheManager::PerformStartupMaintenance()
+CacheMaintenanceReport CacheManager::PerformStartupMaintenance(const std::filesystem::path& appDirectory)
 {
     CacheMaintenanceReport report;
     report.Merge(MigrateLegacyAnimeArtwork());
@@ -497,7 +478,9 @@ CacheMaintenanceReport CacheManager::PerformStartupMaintenance()
     const std::filesystem::path windowsTemp = WindowsTemporaryDirectory();
     if (!windowsTemp.empty())
     {
-        report.Merge(RemoveLegacyTemporaryEntries(windowsTemp));
+        report.Merge(RemoveOwnedDirectoryContents(windowsTemp, CleanupScope::TemporaryRoot, appDirectory));
     }
+    if (!appDirectory.empty())
+        report.Merge(RemoveOwnedDirectoryContents(appDirectory, CleanupScope::AppRoot));
     return report;
 }

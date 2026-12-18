@@ -1874,7 +1874,7 @@ std::string TransferHostServer::BuildManifestJson() const
     std::lock_guard<std::mutex> lock(mutex_);
     std::ostringstream json;
     json << "{\"version\":1,"
-        << "\"transferName\":\"" << JsonEscapeUtf8(options_.transferName.empty() ? L"Rex Transfer" : options_.transferName) << "\","
+        << "\"transferName\":\"" << JsonEscapeUtf8(options_.transferName.empty() ? L"Rex's Toolkit Transfer" : options_.transferName) << "\","
         << "\"expiresAt\":" << snapshot_.expiresAt << ","
         << "\"files\":[";
     for (size_t index = 0; index < files_.size(); ++index)
@@ -2359,7 +2359,7 @@ bool TransferClient::ParseManifest(const std::string& json, SmartTransferManifes
     }
     if (manifest.transferName.empty())
     {
-        manifest.transferName = L"Rex Transfer";
+        manifest.transferName = L"Rex's Toolkit Transfer";
     }
     return true;
 }
@@ -2544,7 +2544,7 @@ struct WebRtcSenderSession::Impl
     {
         std::ostringstream json;
         json << "{\"version\":1,"
-            << "\"transferName\":\"" << JsonEscapeUtf8(options.transferName.empty() ? L"Rex Transfer" : options.transferName) << "\","
+            << "\"transferName\":\"" << JsonEscapeUtf8(options.transferName.empty() ? L"Rex's Toolkit Transfer" : options.transferName) << "\","
             << "\"expiresAt\":" << invite.expiresAt << ","
             << "\"files\":[";
         for (size_t index = 0; index < files.size(); ++index)

@@ -1435,7 +1435,7 @@ std::optional<MacroDefinition> MacroStorageService::ImportMacro(const std::files
     auto macro = MacroFromJson(json);
     if (!macro)
     {
-        errorMessage = L"That file is not a valid Rex macro.";
+        errorMessage = L"That file is not a valid Rex's Toolkit macro.";
         return std::nullopt;
     }
 

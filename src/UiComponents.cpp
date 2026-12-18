@@ -1,4 +1,5 @@
 #include "UiComponents.h"
+#include "Contrast.h"
 
 #include <gdiplus.h>
 #include <windowsx.h>
@@ -682,8 +683,29 @@ void PaintButton(
         label,
         textBounds,
         font,
-        state.enabled ? palette.textPrimary : palette.disabledText,
+        state.enabled ? (primary || state.active ? studio::Foreground(background,palette.textPrimary) : palette.textPrimary) : palette.disabledText,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
+RECT ToolGridLayout::CardRect(std::size_t index) const
+{
+    const int stride = cardSize + gap;
+    const int x = left + static_cast<int>(index % columns) * stride;
+    const int y = top + static_cast<int>(index / columns) * stride;
+    return { x, y, x + cardSize, y + cardSize };
+}
+
+ToolGridLayout CalculateToolGridLayout(const RECT& area, int preferredColumns, UINT dpi, int gapDip)
+{
+    ToolGridLayout grid;
+    const int availableWidth = std::max(1, static_cast<int>(area.right - area.left));
+    grid.gap = Dips(gapDip, dpi);
+    const int fit = std::max(1, (availableWidth + grid.gap) / (Dips(256, dpi) + grid.gap));
+    grid.columns = std::clamp(preferredColumns, 1, std::min(fit, kMaxToolGridColumns));
+    grid.cardSize = std::min(Dips(381, dpi), (availableWidth - (grid.columns - 1) * grid.gap) / grid.columns);
+    grid.left = area.left + (availableWidth - grid.Width()) / 2;
+    grid.top = area.top;
+    return grid;
 }
 
 SliderGeometry CalculateSliderGeometry(
@@ -764,9 +786,12 @@ void PaintSlider(
     const RECT& thumb,
     UINT dpi,
     const Palette& palette,
-    bool enabled)
+    bool enabled,
+    int thumbRadiusDip)
 {
-    const SliderGeometry geometry = CalculateSliderGeometry(track, thumb, dpi);
+    SliderGeometry geometry = CalculateSliderGeometry(track, thumb, dpi);
+    geometry.innerRadius = Dips(thumbRadiusDip, dpi);
+    geometry.outerRadius = Dips(thumbRadiusDip + 4, dpi);
     if (!HasArea(geometry.track))
     {
         return;

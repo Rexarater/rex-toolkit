@@ -50,6 +50,7 @@ public:
     HWND WindowHandle() const;
 
     bool IsInitialized() const;
+    bool IsBusy() const;
     bool IsEnabled() const;
     bool TrayControlsEnabled() const;
     bool RememberPerDevice() const;
@@ -61,6 +62,7 @@ public:
     std::wstring CurrentOutputName() const;
     std::wstring CurrentHeadphoneName() const;
     std::wstring HeadphoneDatabaseVersion() const;
+    std::wstring BackendState() const;
 
     void ToggleEnabled();
     void SelectPreset(const std::wstring& presetId);

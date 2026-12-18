@@ -1,6 +1,8 @@
 #include "ToolkitApp.h"
+#include "AppConstants.h"
 
 #include "EqualizerSetup.h"
+#include "SecurityHelper.h"
 
 #include <shellapi.h>
 #include <windows.h>
@@ -18,11 +20,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool selectEqualizerOutput = false;
     bool verifyEqualizerPackage = false;
     std::wstring equalizerOutputGuid;
+    std::wstring updateToken;
     std::filesystem::path editPath;
     int argumentCount = 0;
     PWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
     if (arguments)
     {
+        if (argumentCount == 4 && !wcscmp(arguments[1], L"--updated"))
+        {
+            updateToken = arguments[3];
+            if (wcscmp(arguments[2], APP_VERSION) || updateToken.size() != 38 ||
+                updateToken.find_first_not_of(L"{}-0123456789abcdefABCDEF") != std::wstring::npos)
+            {
+                LocalFree(arguments);
+                return 25;
+            }
+        }
+        if (argumentCount==2 && (!wcscmp(arguments[1],L"--security-install") || !wcscmp(arguments[1],L"--security-remove")))
+        {
+            const bool remove=!wcscmp(arguments[1],L"--security-remove");
+            LocalFree(arguments);
+            return static_cast<int>(rex::security::ConfigureHelper(remove));
+        }
         for (int index = 1; index < argumentCount; ++index)
         {
             if (wcscmp(arguments[index], L"--minimized-to-tray") == 0)
@@ -128,5 +147,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     ToolkitApp app(instance);
     app.SetStartMinimizedToTray(startMinimizedToTray);
     app.SetPendingEditPath(std::move(editPath));
-    return app.Run(showCommand);
+    return app.Run(showCommand, updateToken);
 }

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <string_view>
 
 namespace rex::ui
@@ -75,6 +76,23 @@ void PaintButton(
     const ControlState& state,
     const ButtonOptions& options = {});
 
+inline constexpr int kDefaultToolGridColumns = 3;
+inline constexpr int kMaxToolGridColumns = 6;
+
+struct ToolGridLayout
+{
+    int columns = 1;
+    int cardSize = 0;
+    int gap = 0;
+    int left = 0;
+    int top = 0;
+
+    int Width() const { return columns * cardSize + (columns - 1) * gap; }
+    RECT CardRect(std::size_t index) const;
+};
+
+ToolGridLayout CalculateToolGridLayout(const RECT& area, int preferredColumns, UINT dpi, int gapDip=18);
+
 struct SliderGeometry
 {
     RECT track {};
@@ -107,7 +125,8 @@ void PaintSlider(
     const RECT& thumb,
     UINT dpi,
     const Palette& palette,
-    bool enabled = true);
+    bool enabled = true,
+    int thumbRadiusDip = 6);
 
 struct SwitchAnimationState
 {

@@ -1,6 +1,9 @@
 #include "AppConstants.h"
 #include "CacheManager.h"
+#include "MediaAuthenticationDialog.h"
+#include "MediaCookieExport.h"
 #include "ToolkitApp.h"
+#include "WhatsNew.h"
 #include "resource.h"
 
 #include <commctrl.h>
@@ -14,6 +17,7 @@
 #include <urlmon.h>
 #include <winhttp.h>
 #include <windowsx.h>
+#include <wtsapi32.h>
 #include <wincodec.h>
 
 #include <algorithm>
@@ -35,6 +39,8 @@
 #include <sstream>
 #include <system_error>
 #include <utility>
+#include "SettingsWindows.h"
+#include "SettingsButton.h"
 
 namespace
 {
@@ -85,8 +91,11 @@ constexpr UINT kSmartTransferApplyResponseFinishedMessage = WM_APP + 137;
 constexpr UINT kVideoCompressionAnalysisFinishedMessage = WM_APP + 138;
 constexpr UINT kVideoCompressionProgressMessage = WM_APP + 139;
 constexpr UINT kVideoCompressionFinishedMessage = WM_APP + 140;
-constexpr UINT kClockTickMessage = WM_APP + 141;
+constexpr UINT_PTR kWallpaperTimer = 1021;
+constexpr UINT_PTR kAssetTimer = 1022;
+constexpr UINT kWhatsNewMessage = WM_APP + 142;
 constexpr UINT kTrayIconId = 1;
+constexpr UINT_PTR kSecurityDeferredTimer = 1016;
 constexpr UINT kTrayMenuOpenCommand = 45001;
 constexpr UINT kTrayMenuExitCommand = 45002;
 constexpr UINT kTrayMenuEqualizerToggleCommand = 45100;
@@ -106,7 +115,8 @@ constexpr UINT kAnimeNotesAutosaveDelayMs = 850;
 constexpr UINT_PTR kResizeTimerId = 1004;
 constexpr UINT kResizeRedrawMs = 66;
 constexpr UINT_PTR kReminderTimerId = 1005;
-constexpr UINT kReminderCheckMs = 30000;
+constexpr UINT kReminderCheckMs = 1000;
+constexpr int kReminderBannerSnoozeMinutes = 4 * 60;
 constexpr UINT_PTR kSmartTransferTimerId = 1006;
 constexpr UINT kSmartTransferRefreshMs = 500;
 constexpr UINT_PTR kMacroRecorderTimerId = 1007;
@@ -118,18 +128,18 @@ constexpr UINT kAppearancePreviewRedrawMs = 16;
 constexpr UINT_PTR kSmoothScrollTimerId = 1010;
 constexpr UINT kSmoothScrollTickMs = 16;
 constexpr UINT_PTR kToolGlowTimerId = 1011;
+constexpr UINT_PTR kFavoriteDragTimerId = 1018;
+constexpr UINT_PTR kUpdateProgressTimerId = 1019;
+constexpr UINT_PTR kUpdateRetryTimerId = 1020;
 constexpr UINT kToolGlowFrameMs = 16;
 constexpr UINT_PTR kToggleSwitchTimerId = 1012;
 constexpr UINT kToggleSwitchFrameMs = 16;
 constexpr UINT_PTR kAnimeSearchDebounceTimerId = 1013;
 constexpr UINT kAnimeSearchDebounceMs = 300;
-constexpr UINT_PTR kBorderEdgeGlowToggleAnimationKey = 1;
-constexpr UINT_PTR kSmoothScrollingToggleAnimationKey = 2;
 constexpr UINT_PTR kAutoClickerAlternateToggleAnimationKey = 3;
 constexpr UINT_PTR kAutoClickerToggleModeAnimationKey = 4;
 constexpr UINT_PTR kMacroTargetFocusToggleAnimationKey = 5;
 constexpr UINT_PTR kMediaEditorCompatibilityToggleAnimationKey = 6;
-constexpr UINT kClockRefreshMs = 200;
 constexpr int kMacroRecordHotkeyId = 2101;
 constexpr int kMacroPlayHotkeyId = 2102;
 constexpr int kMacroStopHotkeyId = 2103;
@@ -143,7 +153,6 @@ constexpr int kAnimeSearchResultCardWidthDip = 216;
 constexpr int kAnimeSearchResultCardHeightDip = 452;
 constexpr int kAnimeSearchResultGridGapDip = 22;
 constexpr int kAnimeSearchResultMaxColumns = 10;
-constexpr int kHomeContentMaxWidthDip = 1180;
 constexpr int kToolHeaderTopDip = 16;
 constexpr int kToolBodyTopDip = 104;
 constexpr unsigned long long kMaximumVideoCompressionTargetBytes = 100000ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -435,6 +444,8 @@ void ApplyPalette(AppTheme theme, const AppearanceSettings& appearance)
     kTextPrimary = palette.textPrimary;
     kTextSecondary = palette.textSecondary;
     kBorder = palette.border;
+    if(theme==AppTheme::HighContrast && !customHighlight && !appearance.backgroundEnabled)
+        kBorder=RGB(155,155,155);
     kInputBackground = palette.inputBackground;
     kButtonBackground = palette.buttonBackground;
     kButtonHover = palette.buttonHover;
@@ -550,12 +561,6 @@ COLORREF EditBorderColor(HWND control)
 {
     return control && GetFocus() == control ? kAccent : kBorder;
 }
-
-struct UpdateInstallResult
-{
-    bool success = false;
-    std::wstring message;
-};
 
 struct VideoCompressionAnalysisThreadResult
 {
@@ -1051,7 +1056,7 @@ std::wstring TimeForEdit(std::chrono::system_clock::time_point value)
 {
     const std::tm local = LocalTimeParts(value);
     wchar_t buffer[16] {};
-    wcsftime(buffer, std::size(buffer), L"%I:%M", &local);
+    wcsftime(buffer, std::size(buffer), local.tm_sec == 0 ? L"%I:%M" : L"%I:%M:%S", &local);
     std::wstring text = buffer;
     if (!text.empty() && text.front() == L'0')
     {
@@ -1396,6 +1401,13 @@ std::vector<ToolDefinition> CreateToolRegistry()
             ToolKind::Reminders
         },
         {
+            L"security",
+            L"Security Center",
+            L"Review sign-ins, protection settings, startup changes and activity while you were away.",
+            false,
+            ToolKind::Security
+        },
+        {
             L"smart_file_transfer",
             L"(Beta) Smart File Transfer",
             L"Send files directly to another Rex's Toolkit user using a transfer code.",
@@ -1645,11 +1657,12 @@ void FillUiSurfaceRect(HDC hdc, const RECT& rect, COLORREF color, UiSurfaceRole 
     DeleteObject(brush);
 }
 
-void FillUiSurfaceRoundRect(HDC hdc, const RECT& rect, int radius, COLORREF color, UiSurfaceRole role)
+void FillUiSurfaceRoundRect(HDC hdc, const RECT& rect, int radius, COLORREF color, UiSurfaceRole role,
+    int minimumOpacity=0)
 {
     if (gUiSurfaceStyle != UiSurfaceStyle::Solid && role != UiSurfaceRole::None)
     {
-        const int opacity = UiSurfaceOpacityForRole(role);
+        const int opacity = std::max(minimumOpacity,UiSurfaceOpacityForRole(role));
         Gdiplus::Graphics graphics(hdc);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         Gdiplus::GraphicsPath path;
@@ -1873,54 +1886,22 @@ bool IsReminderDatePrefix(const std::wstring& text)
 
 bool IsReminderTimePrefix(const std::wstring& text)
 {
-    if (text.empty())
+    if (text.empty()) return true;
+    if (text.size() > 8) return false;
+    size_t start = 0;
+    for (int part = 0; part < 3; ++part)
     {
-        return true;
+        const size_t colon = text.find(L':', start);
+        const std::wstring digits = text.substr(start, colon == std::wstring::npos ? colon : colon - start);
+        if (digits.size() > 2 || std::any_of(digits.begin(), digits.end(), [](wchar_t ch) { return ch < L'0' || ch > L'9'; })) return false;
+        if (digits.empty()) return part > 0 && colon == std::wstring::npos;
+        const int value = _wtoi(digits.c_str());
+        if (part == 0 ? (value < 1 || value > 12) : value > 59) return false;
+        if (colon == std::wstring::npos) return true;
+        if (part == 2 || (part == 1 && digits.size() != 2)) return false;
+        start = colon + 1;
     }
-    if (text.size() > 5)
-    {
-        return false;
-    }
-    const size_t colon = text.find(L':');
-    if (colon != std::wstring::npos && text.find(L':', colon + 1) != std::wstring::npos)
-    {
-        return false;
-    }
-    for (wchar_t ch : text)
-    {
-        if (iswdigit(ch) == 0 && ch != L':')
-        {
-            return false;
-        }
-    }
-    const std::wstring hourText = colon == std::wstring::npos ? text : text.substr(0, colon);
-    if (hourText.empty() || hourText.size() > 2)
-    {
-        return false;
-    }
-    const int hour = _wtoi(hourText.c_str());
-    if (hour < 1 || hour > 12)
-    {
-        return false;
-    }
-    if (colon == std::wstring::npos)
-    {
-        return true;
-    }
-    const std::wstring minuteText = text.substr(colon + 1);
-    if (minuteText.size() > 2)
-    {
-        return false;
-    }
-    if (minuteText.size() == 2)
-    {
-        const int minute = _wtoi(minuteText.c_str());
-        if (minute > 59)
-        {
-            return false;
-        }
-    }
-    return true;
+    return false;
 }
 
 std::optional<std::wstring> ClipboardUnicodeText(HWND owner)
@@ -1967,9 +1948,11 @@ bool SetClipboardUnicodeText(HWND owner, const std::wstring& text)
     {
         std::memcpy(data, text.c_str(), bytes);
         GlobalUnlock(memory);
-        SetClipboardData(CF_UNICODETEXT, memory);
-        memory = nullptr;
-        copied = true;
+        if (SetClipboardData(CF_UNICODETEXT, memory))
+        {
+            memory = nullptr;
+            copied = true;
+        }
     }
     if (memory)
     {
@@ -1997,7 +1980,7 @@ bool IsReminderTimeComplete(const std::wstring& text)
     {
         return false;
     }
-    const size_t colon = text.find(L':');
+    const size_t colon = text.rfind(L':');
     if (colon == std::wstring::npos)
     {
         return !text.empty();
@@ -2362,22 +2345,7 @@ ToolkitApp::ToolkitApp(HINSTANCE instance)
     LoadFavorites();
     LoadWindowSettings();
     LoadAppSettings();
-    ApplyStartupRegistration();
-    if (appSettings_.mediaEditorExplorerIntegration)
-    {
-        std::wstring ignoredError;
-        if (!shellIntegrationService_.SetMediaEditorContextMenuEnabled(
-            true,
-            AppExecutablePath(),
-            ignoredError))
-        {
-            appSettings_.mediaEditorExplorerIntegration = false;
-        }
-    }
-    else if (shellIntegrationService_.IsMediaEditorContextMenuEnabled())
-    {
-        appSettings_.mediaEditorExplorerIntegration = true;
-    }
+    ReadIntegrations();
     ApplyPalette(appSettings_.theme, appSettings_.appearance);
     ApplyUiSurfaceAppearance(appSettings_.appearance);
     currentPage_ = appSettings_.startPage == DefaultStartPage::AllTools ? Page::AllTools : Page::Favorites;
@@ -2473,14 +2441,14 @@ void ToolkitApp::ReleaseSingleInstance()
     singleInstanceMutex_ = nullptr;
 }
 
-int ToolkitApp::Run(int showCommand)
+int ToolkitApp::Run(int showCommand, const std::wstring& updateToken)
 {
     if (!ClaimSingleInstance())
     {
         return 0;
     }
 
-    const CacheMaintenanceReport cacheReport = CacheManager::PerformStartupMaintenance();
+    const CacheMaintenanceReport cacheReport = CacheManager::PerformStartupMaintenance(AppExecutablePath().parent_path());
     const std::wstring cacheSummary = cacheReport.Summary() + L"\r\n";
     OutputDebugStringW(cacheSummary.c_str());
 
@@ -2490,9 +2458,51 @@ int ToolkitApp::Run(int showCommand)
         return 1;
     }
 
+    if (!updateToken.empty())
+    {
+        HANDLE started = OpenEventW(EVENT_MODIFY_STATE, FALSE, (L"Local\\RexUpdateStarted-" + updateToken).c_str());
+        if (started)
+        {
+            SetEvent(started);
+            CloseHandle(started);
+        }
+    }
+    else if (const auto recovery = rex::updates::PendingRecovery(AppExecutablePath()); !recovery.empty())
+    {
+        MessageBoxW(hwnd_, (L"An update was interrupted. Some files may be from different versions. "
+            L"Reinstall the complete release in a fresh folder, or recover the previous files from\n\n" +
+            recovery.wstring()).c_str(), L"Rex's Toolkit update incomplete", MB_OK | MB_ICONWARNING);
+    }
+    whatsNewPending_ = rex::updates::IsUpgrade(appSettings_.lastSeenVersion, APP_VERSION);
+    if (whatsNewPending_) PostMessageW(hwnd_, kWhatsNewMessage, 0, 0);
     MSG message {};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
     {
+        if(studioHexEdit_ && message.hwnd==studioHexEdit_ && message.message==WM_KEYDOWN)
+        {
+            if(message.wParam==VK_RETURN || message.wParam==VK_ESCAPE || message.wParam==VK_TAB)
+            {
+                if(FinishStudioHex(message.wParam!=VK_ESCAPE,true) && message.wParam==VK_TAB)
+                    SettingsKey(VK_TAB);
+                continue;
+            }
+            if(message.wParam=='A' && GetKeyState(VK_CONTROL)<0)
+            {
+                SendMessageW(studioHexEdit_,EM_SETSEL,0,-1);
+                continue;
+            }
+        }
+        if (message.message==WM_KEYDOWN && message.wParam=='0' && GetKeyState(VK_CONTROL)<0 &&
+            currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance)
+        {
+            CloseDropdown();
+            auto next=CurrentLook();
+            next.settings.scale=100;
+            CommitLook(next);
+            continue;
+        }
+        if (message.message == WM_KEYDOWN && currentPage_ == Page::Tool && currentTool_ == ToolKind::Security &&
+            securityPage_.Key(message.hwnd, message.wParam, SmoothScrolling())) continue;
         if (message.message == WM_KEYDOWN &&
             message.wParam == 'V' &&
             (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
@@ -2855,31 +2865,23 @@ LRESULT CALLBACK ToolkitApp::MouseHookProc(int code, WPARAM wParam, LPARAM lPara
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-VOID CALLBACK ToolkitApp::ClockTimerCallback(PVOID context, BOOLEAN)
-{
-    auto* app = static_cast<ToolkitApp*>(context);
-    if (!app || !app->hwnd_)
-    {
-        return;
-    }
-
-    bool expected = false;
-    if (app->clockTickPosted_.compare_exchange_strong(expected, true))
-    {
-        if (!PostMessageW(app->hwnd_, kClockTickMessage, 0, 0))
-        {
-            app->clockTickPosted_ = false;
-        }
-    }
-}
 
 LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 {
+    static const UINT taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
+    if (taskbarCreated && message==taskbarCreated)
+    {
+        trayIconVisible_=securityBalloon_=false;
+        if (minimizedToTray_ || appSettings_.global.tray) AddTrayIcon();
+        if (minimizedToTray_ && !trayIconVisible_) ShowWindow(hwnd_,SW_MINIMIZE);
+        return 0;
+    }
     switch (message)
     {
     case WM_CREATE:
     {
-        dpi_ = GetDpiForWindow(hwnd_);
+        SyncWindowsTheme();
+        dpi_ = EffectiveDpi(GetDpiForWindow(hwnd_));
         titleFont_ = CreateUiFont(dpi_, 17, FW_SEMIBOLD);
         navFont_ = CreateUiFont(dpi_, 12, FW_SEMIBOLD);
         headingFont_ = CreateUiFont(dpi_, 22, FW_SEMIBOLD, L"Bahnschrift SemiBold");
@@ -2905,6 +2907,10 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         LoadToolIconResources();
         mediaEditorPage_.Create(instance_, hwnd_);
         equalizerPage_.Create(instance_, hwnd_);
+        securityPage_.Create(hwnd_);
+        securityPage_.testNotification=[this]{
+            return ShowSecurityNotice({"Security notification test","Rex's Toolkit can send security notifications on this PC."});
+        };
         equalizerPage_.SetBackgroundPainter([this](HDC target, const RECT& sourceBounds)
         {
             RECT destination {
@@ -2918,8 +2924,8 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
                 appearanceBackgroundCacheDc_ &&
                 appearanceBackgroundCacheBitmap_ &&
                 sourceBounds.left >= 0 && sourceBounds.top >= 0 &&
-                sourceBounds.right <= appearanceBackgroundCacheSize_.cx &&
-                sourceBounds.bottom <= appearanceBackgroundCacheSize_.cy;
+                sourceBounds.right <= nativeSize_.cx &&
+                sourceBounds.bottom <= nativeSize_.cy;
             if (cachedRegionAvailable)
             {
                 BitBlt(
@@ -2941,17 +2947,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         DragAcceptFiles(hwnd_, TRUE);
         RecalculateLayout();
         lastClockLabel_ = CurrentDateTimeLabel();
-        if (!CreateTimerQueueTimer(
-            &clockTimerQueueTimer_,
-            nullptr,
-            ClockTimerCallback,
-            this,
-            20,
-            kClockRefreshMs,
-            WT_EXECUTEDEFAULT))
-        {
-            SetTimer(hwnd_, kClockTimerId, kClockRefreshMs, nullptr);
-        }
+        ConfigureClock(IsWindowVisible(hwnd_)!=FALSE);
         SetTimer(hwnd_, kReminderTimerId, kReminderCheckMs, nullptr);
         UpdateReminderBanner();
         if (!startMinimizedToTray_)
@@ -2965,63 +2961,40 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             OpenTool(ToolKind::MediaEditor);
             mediaEditorPage_.OpenFiles({ path });
         }
-        StartUpdateCheck(true);
+        if (appSettings_.global.tray) AddTrayIcon();
+        if (appSettings_.global.shortcut)
+            shortcutActive_ = RegisterHotKey(hwnd_, settingsHotkey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, appSettings_.global.shortcut) != FALSE;
+        if (appSettings_.global.automatic) StartUpdateCheck(true);
         return 0;
     }
 
+    case WM_SHOWWINDOW:
+        ConfigureClock(wParam && !IsIconic(hwnd_));
+        break;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        SyncWindowsTheme();
+        break;
+    case WM_TIMECHANGE:
+        ConfigureClock(IsWindowVisible(hwnd_) && !IsIconic(hwnd_));
+        break;
+    case WM_ACTIVATEAPP:
+        appActive_=wParam!=0;
+        if(!appActive_) StopSmoothScroll();
+        if (!wParam && activeDropdown_==DropdownKind::SettingsChoice) CloseDropdown();
+        if (!wParam) CancelFavoriteDrag();
+        else if (currentPage_==Page::Settings && settingsSection_!=SettingsSection::Appearance)
+        {
+            ReadIntegrations();
+            RecalculateLayout();
+            InvalidateRect(hwnd_,nullptr,FALSE);
+        }
+        break;
+
     case WM_DPICHANGED:
     {
-        dpi_ = HIWORD(wParam);
-        InvalidateToolCardCache();
-        animeSearchCoverCache_.clear();
-
-        DeleteObject(titleFont_);
-        DeleteObject(navFont_);
-        DeleteObject(headingFont_);
-        DeleteObject(bodyFont_);
-        DeleteObject(searchInputFont_);
-        DeleteObject(monospaceFont_);
-        DeleteObject(animeItemFont_);
-        DeleteObject(animeBodyFont_);
-
-        titleFont_ = CreateUiFont(dpi_, 17, FW_SEMIBOLD);
-        navFont_ = CreateUiFont(dpi_, 12, FW_SEMIBOLD);
-        headingFont_ = CreateUiFont(dpi_, 22, FW_SEMIBOLD, L"Bahnschrift SemiBold");
-        bodyFont_ = CreateUiFont(dpi_, 11, FW_NORMAL);
-        searchInputFont_ = CreateUiFont(dpi_, 12, FW_NORMAL);
-        monospaceFont_ = CreateUiFont(dpi_, 10, FW_NORMAL, L"Cascadia Mono");
-        animeItemFont_ = CreateUiFont(dpi_, 14, FW_SEMIBOLD);
-        animeBodyFont_ = CreateUiFont(dpi_, 12, FW_NORMAL);
-
-        for (HWND edit : { mediaUrlEdit_, mediaFileNameEdit_, videoCompressorTargetEdit_, smartTransferNameEdit_, smartTransferStunEdit_, smartTransferCodeEdit_, allToolsSearchEdit_, reminderTitleEdit_, reminderDateEdit_, reminderTimeEdit_, reminderCategoryEdit_, reminderSearchEdit_, macroNameEdit_ })
-        {
-            if (!edit)
-            {
-                continue;
-            }
-            SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(searchInputFont_), TRUE);
-            SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Dips(8), Dips(6)));
-        }
-        if (animeSearchEdit_)
-        {
-            SendMessageW(animeSearchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(searchInputFont_), TRUE);
-            SendMessageW(animeSearchEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Dips(8), Dips(6)));
-        }
-        if (animeImportEdit_)
-        {
-            SendMessageW(animeImportEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(searchInputFont_), TRUE);
-            SendMessageW(animeImportEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Dips(8), Dips(6)));
-        }
-        if (animeNotesEdit_)
-        {
-            SendMessageW(animeNotesEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monospaceFont_), TRUE);
-            SendMessageW(animeNotesEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Dips(4), Dips(4)));
-        }
-        if (reminderNotesEdit_)
-        {
-            SendMessageW(reminderNotesEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monospaceFont_), TRUE);
-            SendMessageW(reminderNotesEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Dips(4), Dips(4)));
-        }
+        CancelFavoriteDrag();
+        ScaleFonts(EffectiveDpi(HIWORD(wParam)));
 
         const RECT* suggested = reinterpret_cast<RECT*>(lParam);
         SetWindowPos(
@@ -3058,6 +3031,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_EXITSIZEMOVE:
         liveResize_ = false;
         resizeLayoutPending_ = false;
+        ScaleFonts(EffectiveDpi(GetDpiForWindow(hwnd_)));
         KillTimer(hwnd_, kResizeTimerId);
         RecalculateLayout();
         UpdateMacroRecorderControls();
@@ -3065,10 +3039,16 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_SIZE:
+        FinishStudioHex(false);
+        if (activeDropdown_==DropdownKind::SettingsChoice) CloseDropdown();
+        CancelFavoriteDrag();
+        ConfigureClock(wParam!=SIZE_MINIMIZED && IsWindowVisible(hwnd_));
         if (wParam == SIZE_MINIMIZED)
         {
             return 0;
         }
+        if(!liveResize_ && bodyFont_) ScaleFonts(EffectiveDpi(GetDpiForWindow(hwnd_)));
+        if (whatsNewPending_) PostMessageW(hwnd_, kWhatsNewMessage, 0, 0);
         CommitSmoothScrollAtVisualOffset();
         if (liveResize_ && wParam == SIZE_MAXIMIZED)
         {
@@ -3091,7 +3071,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
                 clientRect_.bottom
             };
             dateTimeRect_ = {
-                std::max(settingsNavRect_.right + Dips(20), headerRect_.right - Dips(250)),
+                std::max(settingsNavRect_.right + Dips(20), headerRect_.right - Dips(400)),
                 headerRect_.top,
                 headerRect_.right - Dips(28),
                 headerRect_.bottom
@@ -3118,7 +3098,37 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return reinterpret_cast<LRESULT>(editBackgroundBrush_);
     }
 
+    case WM_DRAWITEM:
+    {
+        // Focus and enabled-state changes can request an immediate owner draw.
+        // Settings controls are already drawn by LayoutPreferences.
+        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (draw && draw->CtlType == ODT_BUTTON && draw->CtlID >= 12000 &&
+            draw->CtlID - 12000 < settingsButtons_.size() &&
+            settingsButtons_[draw->CtlID - 12000] == draw->hwndItem)
+            return TRUE;
+        break;
+    }
+
     case WM_COMMAND:
+        if(studioHexEdit_ && reinterpret_cast<HWND>(lParam)==studioHexEdit_)
+        {
+            if(HIWORD(wParam)==EN_CHANGE) InvalidateRect(hwnd_,nullptr,FALSE);
+            if(HIWORD(wParam)==EN_KILLFOCUS) FinishStudioHex(false);
+            return 0;
+        }
+        if (lParam && HIWORD(wParam)==BN_CLICKED && LOWORD(wParam)>=12000)
+        {
+            const size_t index=LOWORD(wParam)-12000;
+            if (index<settingsButtons_.size() && index<settingsItems_.size() &&
+                settingsButtons_[index]==reinterpret_cast<HWND>(lParam))
+            {
+                auto item=settingsItems_[index];
+                if (item.enabled) item.activate();
+                return 0;
+            }
+        }
+        if (HIWORD(wParam) == EN_CHANGE && securityPage_.InputChanged(reinterpret_cast<HWND>(lParam))) return 0;
         if (reinterpret_cast<HWND>(lParam) == videoCompressorTargetEdit_ && HIWORD(wParam) == EN_CHANGE)
         {
             RecalculateVideoCompressionPlan();
@@ -3299,8 +3309,9 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_GETMINMAXINFO:
     {
         auto* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
-        minMaxInfo->ptMinTrackSize.x = Dips(kMinWindowWidth);
-        minMaxInfo->ptMinTrackSize.y = Dips(kMinWindowHeight);
+        const UINT monitorDpi=GetDpiForWindow(hwnd_);
+        minMaxInfo->ptMinTrackSize.x = MulDiv(kMinWindowWidth,monitorDpi,96);
+        minMaxInfo->ptMinTrackSize.y = MulDiv(kMinWindowHeight,monitorDpi,96);
         return 0;
     }
 
@@ -3318,6 +3329,8 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_MOUSEMOVE:
+        if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
+            securityPage_.Hover({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
         OnMouseMove({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
         return 0;
 
@@ -3326,6 +3339,9 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_MOUSELEAVE:
+        HoverStudio({-1,-1});
+        if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
+            securityPage_.Hover({-1,-1});
         mouseLeaveTracking_ = false;
         if (toolGlowRedrawPending_)
         {
@@ -3368,7 +3384,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
             if (hadPreviousButtonHover)
             {
-                RECT repaint = PaddedRect(previousButtonHover, Dips(3));
+                RECT repaint = ButtonRepaintBounds(previousButtonHover);
                 InvalidateRect(hwnd_, &repaint, FALSE);
             }
             if (previousToolHover >= 0)
@@ -3409,10 +3425,12 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_CANCELMODE:
     case WM_CAPTURECHANGED:
     {
+        if (favoriteDrag_.Captured()) CancelFavoriteDrag();
+        securityPage_.EndDrag();
         const bool scrollbarWasDragging = scrollBarDragging_;
         const bool speedWasDragging = speedSliderDragging_;
         const bool appearanceWasDragging =
-            appearanceSliderDragging_ != AppearanceSlider::None ||
+            activeAdjustment_.has_value() ||
             appearancePreviewDragging_;
         const bool testWasHeld = testButtonHeld_;
         const bool pointerStateWasActive =
@@ -3426,7 +3444,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         scrollBarDragging_ = false;
         speedSliderDragging_ = false;
         converterQualityDragging_ = false;
-        appearanceSliderDragging_ = AppearanceSlider::None;
+        activeAdjustment_.reset();
         appearancePreviewDragging_ = false;
         hasPressedButton_ = false;
         pressedButtonRect_ = {};
@@ -3439,7 +3457,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         {
             KillTimer(hwnd_, kAppearancePreviewTimerId);
             appearancePreviewRedrawPending_ = false;
-            SaveAndApplyAppearance(false);
+            FinishLook();
         }
         if (testWasHeld)
         {
@@ -3497,6 +3515,44 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_TIMER:
+        if (wParam == kUpdateRetryTimerId)
+        {
+            KillTimer(hwnd_, kUpdateRetryTimerId);
+            if (appSettings_.global.automatic && updateRetryScheduled_ && !updateChecking_ && !pendingUpdate_)
+                StartUpdateCheck(true);
+            updateRetryScheduled_ = false;
+            return 0;
+        }
+        if (wParam == kUpdateProgressTimerId)
+        {
+            RefreshUpdateProgress();
+            return 0;
+        }
+        if (wParam == kFavoriteDragTimerId)
+        {
+            TickFavoriteDrag();
+            return 0;
+        }
+        if (wParam==kSecurityDeferredTimer)
+        {
+            FlushNotices();
+            return 0;
+        }
+        if (wParam == rex::security::PageView::SetupTimer)
+        {
+            securityPage_.PollSetup();
+            return 0;
+        }
+        if (wParam == rex::security::PageView::TimelineScrollTimer)
+        {
+            securityPage_.AnimateTimelineScroll(GetTickCount64());
+            return 0;
+        }
+        if (wParam == rex::security::PageView::HoverTimer)
+        {
+            securityPage_.AnimateHover();
+            return 0;
+        }
         if (wParam == kAnimeSearchDebounceTimerId)
         {
             KillTimer(hwnd_, kAnimeSearchDebounceTimerId);
@@ -3518,7 +3574,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         if (wParam == kClockTimerId)
         {
-            RefreshClockDisplay();
+            ConfigureClock(IsWindowVisible(hwnd_) && !IsIconic(hwnd_));
             return 0;
         }
         if (wParam == kAnimeNotesAutosaveTimerId)
@@ -3585,32 +3641,14 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             InvalidateMacroOverlay();
             return 0;
         }
-        if (wParam == kAppearanceApplyTimerId)
-        {
-            KillTimer(hwnd_, kAppearanceApplyTimerId);
-            SaveAndApplyAppearance(false);
-            return 0;
-        }
-        if (wParam == kAppearancePreviewTimerId)
+        if(wParam==kWallpaperTimer) { CompleteWallpaper(); return 0; }
+        if(wParam==kAssetTimer) { FinishAssetJob(); return 0; }
+        if(wParam==kAppearanceApplyTimerId) { FinishLook(); return 0; }
+        if(wParam==kAppearancePreviewTimerId)
         {
             KillTimer(hwnd_, kAppearancePreviewTimerId);
-            appearancePreviewRedrawPending_ = false;
-            if (currentPage_ == Page::Settings && settingsSection_ == SettingsSection::Appearance)
-            {
-                if (appearanceSliderDragging_ == AppearanceSlider::UiSurfaceOpacity)
-                {
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-                else
-                {
-                    RECT repaint = PaddedRect(settingsAppearanceBackgroundSectionRect_, Dips(4));
-                    InvalidateRect(hwnd_, &repaint, FALSE);
-                }
-            }
-            else
-            {
-                InvalidateRect(hwnd_, &contentRect_, FALSE);
-            }
+            appearancePreviewRedrawPending_=false;
+            InvalidateRect(hwnd_,nullptr,FALSE);
             return 0;
         }
         if (wParam == kSmoothScrollTimerId)
@@ -3633,7 +3671,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         {
             KillTimer(hwnd_, kToolGlowTimerId);
             toolGlowRedrawPending_ = false;
-            if (!appSettings_.appearance.borderEdgeGlowEnabled)
+            if (!EdgeLighting())
             {
                 toolGlowPaintPoint_ = { -32768, -32768 };
                 return 0;
@@ -3652,12 +3690,8 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
 
-    case kClockTickMessage:
-        clockTickPosted_ = false;
-        RefreshClockDisplay();
-        return 0;
-
     case WM_HOTKEY:
+        if (wParam == settingsHotkey && shortcutActive_) { RestoreFromTray(); return 0; }
         HandleMacroHotkey(static_cast<int>(wParam));
         return 0;
 
@@ -3666,6 +3700,21 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_KEYDOWN:
+        if (SettingsKey(wParam)) return 0;
+        if (favoriteDrag_.Captured())
+        {
+            if (wParam == VK_ESCAPE) CancelFavoriteDrag();
+            return 0;
+        }
+        if (toolHelpTool_ != ToolKind::None)
+        {
+            if (wParam == VK_ESCAPE || wParam == VK_RETURN)
+            {
+                CloseToolHelp();
+            }
+            return 0;
+        }
+
         if (awaitingMacroRecordHotkey_ || awaitingMacroPlayHotkey_ || awaitingMacroStopHotkey_)
         {
             if (wParam != VK_ESCAPE)
@@ -3773,7 +3822,6 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         HDROP drop = reinterpret_cast<HDROP>(wParam);
         POINT dropPoint {};
         DragQueryPoint(drop, &dropPoint);
-
         std::vector<std::filesystem::path> droppedPaths;
         const UINT fileCount = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
         for (UINT index = 0; index < fileCount; ++index)
@@ -3783,7 +3831,12 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             droppedPaths.emplace_back(path);
         }
         DragFinish(drop);
-
+        if(currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance &&
+            appearanceTab_==AppearanceTab::BackgroundStudio && droppedPaths.size()==1)
+        {
+            SelectWallpaper(droppedPaths.front());
+            return 0;
+        }
         if (currentPage_ == Page::Tool && currentTool_ == ToolKind::FileConverter &&
             IsPointInRect(converterDropZoneRect_, dropPoint))
         {
@@ -3854,6 +3907,8 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case kConversionFinishedMessage:
         fileConverterConverting_ = false;
         FinishConversionThread();
+        if (std::any_of(conversionJobs_.begin(), conversionJobs_.end(), [](const auto& job){return job.status == ConversionStatus::Complete;}))
+            Notify(Source::Conversion);
         UpdateFileConverterSummary();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
@@ -3869,13 +3924,19 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case kMediaFinishedMessage:
+    {
+        const bool wasAnalyzing = mediaAnalyzing_;
+        const bool wasDownloading = mediaDownloading_;
         mediaAnalyzing_ = false;
         mediaMusicAnalyzing_ = false;
         mediaDownloading_ = false;
         FinishMediaThread();
         UpdateMediaDownloaderControls();
         InvalidateRect(hwnd_, nullptr, FALSE);
+        if (wasDownloading && mediaDownloadJob_.status == MediaDownloadStatus::Complete) Notify(Source::Downloads);
+        MaybeRetryMediaAuthentication(wasAnalyzing, wasDownloading);
         return 0;
+    }
 
     case kVideoCompressionAnalysisFinishedMessage:
     {
@@ -3922,6 +3983,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         FinishVideoCompressorThread();
         if (result)
         {
+            if (result->success) Notify(Source::Compression);
             ApplyVideoCompressionResult(*result);
         }
         UpdateVideoCompressorControls();
@@ -3930,12 +3992,17 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case kWhatsNewMessage:
+        CheckWhatsNew();
+        return 0;
+
     case kUpdateCheckFinishedMessage:
     {
         std::unique_ptr<UpdateCheckResult> result(reinterpret_cast<UpdateCheckResult*>(lParam));
         if (result)
         {
             ApplyUpdateCheckResult(*result);
+            if (currentPage_==Page::Settings) RecalculateLayout();
         }
         FinishUpdateThread();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -3943,22 +4010,9 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case kUpdateInstallFinishedMessage:
-    {
-        std::unique_ptr<UpdateInstallResult> result(reinterpret_cast<UpdateInstallResult*>(lParam));
-        updateInstalling_ = false;
-        if (result)
-        {
-            updateInstallStatus_ = result->message;
-        }
-        FinishUpdateThread();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        if (result && result->success)
-        {
-            forceClose_ = true;
-            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
-        }
+        FinishUpdatePreparation();
+        if (currentPage_==Page::Settings) RecalculateLayout();
         return 0;
-    }
 
     case kAnimeSearchFinishedMessage:
     {
@@ -4157,6 +4211,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         if (result)
         {
             smartTransferReceiveStatusMessage_ = result->message;
+            if (result->success) Notify(Source::Transfer);
             smartTransferDownloadProgress_.status = result->success
                 ? SmartTransferClientStatus::Complete
                 : SmartTransferClientStatus::Failed;
@@ -4240,16 +4295,76 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_ERASEBKGND:
         return 1;
 
+    case settingsStorageDone:
+        if (storageWorker_.joinable()) storageWorker_.join();
+        storageSummary_=measuredSummary_;
+        removableSize_=measuredSize_;
+        measuringStorage_ = false;
+        RecalculateLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+
     case WM_CLOSE:
-        if (appSettings_.minimizeToTrayOnClose && !forceClose_)
+        if (!forceClose_ && appSettings_.global.ask)
+        {
+            const auto answer = MessageBoxW(hwnd_, L"Exit Rex's Toolkit?\n\nYes exits and stops in-app reminders and monitoring. No keeps them running in the tray.",
+                L"Close Rex's Toolkit", MB_YESNOCANCEL | MB_ICONQUESTION);
+            if (answer == IDCANCEL) return 0;
+            if (answer == IDNO) { MinimizeToTray(); return 0; }
+        }
+        else if (appSettings_.minimizeToTrayOnClose && !forceClose_)
         {
             MinimizeToTray();
             return 0;
         }
-        DestroyWindow(hwnd_);
+        if (forceClose_ || ConfirmExit()) DestroyWindow(hwnd_);
         return 0;
 
+    case WM_WTSSESSION_CHANGE:
+    {
+        using namespace rex::security;
+        if (wParam == WTS_SESSION_LOCK) securityPage_.monitor.Send({Action::Session,"lock","Workstation locked",Now()});
+        if (wParam == WTS_SESSION_UNLOCK) securityPage_.monitor.Send({Action::Session,"unlock","Workstation unlocked",Now()});
+        if (wParam == WTS_SESSION_LOGON) securityPage_.monitor.Send({Action::Session,"login","Signed in",Now()});
+        if (wParam == WTS_SESSION_LOGOFF) securityPage_.monitor.Send({Action::Session,"logoff","Signed out or Windows shutting down",Now()});
+        return 0;
+    }
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMSUSPEND)
+            securityPage_.monitor.Send({rex::security::Action::Session,"sleep","Computer entered sleep",rex::security::Now()});
+        else if (wParam == PBT_APMRESUMEAUTOMATIC)
+            securityPage_.monitor.Send({rex::security::Action::Session,"wake","Computer resumed",rex::security::Now()});
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wParam)
+        {
+            securityPage_.monitor.Send({rex::security::Action::Session,"logoff","Signed out or Windows shutting down",rex::security::Now()});
+            securityPage_.monitor.Stop();
+        }
+        return 0;
+    case rex::security::Updated:
+    {
+        std::vector<rex::security::Alert> notices;
+        securityPage_.Update(securityPage_.monitor.Read(notices));
+        if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
+            InvalidateRect(hwnd_, &contentRect_, FALSE);
+        DeliverSecurityNotices(std::move(notices));
+        return 0;
+    }
     case kTrayIconMessage:
+        if (lParam == NIN_BALLOONUSERCLICK && securityBalloon_)
+        {
+            securityBalloon_ = false;
+            RestoreFromTray();
+            OpenNotice(balloonSource_);
+            return 0;
+        }
+        if (lParam == NIN_BALLOONTIMEOUT || lParam == NIN_BALLOONHIDE)
+        {
+            securityBalloon_ = false;
+            if (!minimizedToTray_ && !appSettings_.global.tray) RemoveTrayIcon();
+            return 0;
+        }
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK)
         {
             RestoreFromTray();
@@ -4292,13 +4407,20 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DESTROY:
+        if (shortcutActive_) UnregisterHotKey(hwnd_,settingsHotkey);
+        if (storageWorker_.joinable()) storageWorker_.join();
+        CancelFavoriteDrag();
+        KillTimer(hwnd_, kUpdateRetryTimerId);
+        KillTimer(hwnd_, kUpdateProgressTimerId);
+        if (pendingUpdate_) pendingUpdate_->progress.Cancel();
+        WTSUnRegisterSessionNotification(hwnd_);
+        securityPage_.monitor.Stop();
         KillTimer(hwnd_, kAnimeSearchDebounceTimerId);
-        if (clockTimerQueueTimer_)
-        {
-            DeleteTimerQueueTimer(nullptr, clockTimerQueueTimer_, INVALID_HANDLE_VALUE);
-            clockTimerQueueTimer_ = nullptr;
-        }
-        clockTickPosted_ = false;
+        KillTimer(hwnd_,kWallpaperTimer);
+        KillTimer(hwnd_,kAssetTimer);
+        if(assetJob_.valid()) assetJob_.wait();
+        assetComplete_={};
+        if(wallpaperJob_.valid()) wallpaperJob_.wait();
         conversionCancelRequested_ = true;
         mediaCancelRequested_ = true;
         videoCompressionCancelRequested_ = true;
@@ -4307,6 +4429,7 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         FinishMediaThread();
         FinishVideoCompressorThread();
         FinishUpdateThread();
+        pendingUpdate_.reset();
         FinishAnimeThread();
         FinishSmartTransferThread();
         smartFileTransferService_.StopHosting();
@@ -4344,17 +4467,6 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         RemoveTrayIcon();
         ReleaseToolCardCache();
         logo_.reset();
-        autoClickerIcon_.reset();
-        fileConverterIcon_.reset();
-        mediaDownloaderIcon_.reset();
-        remindersIcon_.reset();
-        smartFileTransferIcon_.reset();
-        macroRecorderIcon_.reset();
-        videoCompressorIcon_.reset();
-        mediaEditorIcon_.reset();
-        allToolsIcon_.reset();
-        settingsIcon_.reset();
-        customImageIcon_.reset();
         autoClickerIconTinted_.reset();
         fileConverterIconTinted_.reset();
         mediaDownloaderIconTinted_.reset();
@@ -4363,15 +4475,17 @@ LRESULT ToolkitApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         macroRecorderIconTinted_.reset();
         videoCompressorIconTinted_.reset();
         mediaEditorIconTinted_.reset();
+        equalizerIconTinted_.reset();
+        securityIconTinted_.reset();
         allToolsIconTinted_.reset();
         settingsIconTinted_.reset();
         customImageIconTinted_.reset();
+        infoIconTinted_.reset();
         animeCoverCache_.clear();
         animeCoverCacheMisses_.clear();
         animeCoverCacheBytes_ = 0;
         animeCoverCacheUseCounter_ = 0;
         appearanceSourceBitmap_.reset();
-        appearancePreviewBackgroundCache_.reset();
         ReleaseAppearanceBackgroundNativeCache();
         appearanceBackgroundCache_.reset();
         ReleaseBackBuffer();
@@ -4563,7 +4677,11 @@ void ToolkitApp::MinimizeToTray()
     trayRestoreMaximized_ = IsZoomed(hwnd_) != FALSE;
     SaveWindowSettings();
     AddTrayIcon();
-    minimizedToTray_ = true;
+    minimizedToTray_ = trayIconVisible_;
+    autoClickerActivationHeld_ = false;
+    SetAutoClickerRunning(false);
+    InstallInputHooks();
+    RegisterMacroHotkeys();
 
     if (trayIconVisible_)
     {
@@ -4582,11 +4700,10 @@ void ToolkitApp::RestoreFromTray()
         return;
     }
 
-    EnableAutomationInputs();
-
     const bool wasMinimizedToTray = minimizedToTray_;
     const bool shouldRestoreMaximized = wasMinimizedToTray && trayRestoreMaximized_;
     minimizedToTray_ = false;
+    EnableAutomationInputs();
     if (shouldRestoreMaximized)
     {
         ShowWindow(hwnd_, SW_MAXIMIZE);
@@ -4602,9 +4719,25 @@ void ToolkitApp::RestoreFromTray()
     SetForegroundWindow(hwnd_);
     SetActiveWindow(hwnd_);
     SetFocus(hwnd_);
-    RemoveTrayIcon();
+    if (!appSettings_.global.tray && !securityBalloon_) RemoveTrayIcon();
+    if (whatsNewPending_) PostMessageW(hwnd_, kWhatsNewMessage, 0, 0);
     RecalculateLayout();
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ToolkitApp::DeliverSecurityNotices(std::vector<rex::security::Alert> notices)
+{
+    if (notices.empty()) return;
+    const auto& notice=*std::max_element(notices.begin(),notices.end(),
+        [](const auto& a,const auto& b){return a.level<b.level;});
+    ShowSecurityNotice(notice,notices.size()>1);
+}
+
+bool ToolkitApp::ShowSecurityNotice(const rex::security::Alert& notice,bool more)
+{
+    return Notify(Source::Security,rex::security::Wide(notice.title),
+        rex::security::Wide(notice.body) + (more ? L" More activity is available in Security Center." : L""),
+        notice.level==rex::security::Urgent);
 }
 
 void ToolkitApp::AddTrayIcon()
@@ -4654,6 +4787,17 @@ void ToolkitApp::ShowTrayMenu(POINT screenPoint)
     }
 
     AppendMenuW(menu, MF_STRING, kTrayMenuOpenCommand, L"Open Rex's Toolkit");
+    std::vector<ToolKind> trayTools;
+    if (appSettings_.global.favorites)
+    {
+        for (const auto& id : favoriteOrder_)
+            for (const auto& tool : tools_)
+                if (tool.id == id && tool.favorite && IsToolAvailable(tool.kind))
+                {
+                    AppendMenuW(menu, MF_STRING, 5000 + trayTools.size(), tool.name.c_str());
+                    trayTools.push_back(tool.kind);
+                }
+    }
 
     constexpr std::array<const wchar_t*, 6> trayPresetIds {
         L"balanced",
@@ -4755,11 +4899,12 @@ void ToolkitApp::ShowTrayMenu(POINT screenPoint)
             static_cast<size_t>(command - kTrayMenuEqualizerPresetBaseCommand);
         equalizerPage_.SelectPreset(trayPresetIds[index]);
     }
-    else if (command == kTrayMenuExitCommand)
+    else if (command >= 5000 && command < 5000 + trayTools.size())
     {
-        forceClose_ = true;
-        DestroyWindow(hwnd_);
+        RestoreFromTray();
+        OpenTool(trayTools[command - 5000]);
     }
+    else if (command == kTrayMenuExitCommand && ConfirmExit()) DestroyWindow(hwnd_);
 }
 
 void ToolkitApp::LoadLogoResource()
@@ -4819,18 +4964,20 @@ std::unique_ptr<Gdiplus::Bitmap> ToolkitApp::LoadPngResource(int resourceId) con
 
 void ToolkitApp::LoadToolIconResources()
 {
-    autoClickerIcon_ = LoadPngResource(IDR_AUTO_CLICKER_ICON);
-    fileConverterIcon_ = LoadPngResource(IDR_FILE_CONVERTER_ICON);
-    mediaDownloaderIcon_ = LoadPngResource(IDR_MEDIA_DOWNLOADER_ICON);
-    remindersIcon_ = LoadPngResource(IDR_REMINDERS_ICON);
-    smartFileTransferIcon_ = LoadPngResource(IDR_SMART_FILE_TRANSFER_ICON);
-    macroRecorderIcon_ = LoadPngResource(IDR_MACRO_RECORDER_ICON);
-    videoCompressorIcon_ = LoadPngResource(IDR_VIDEO_COMPRESSOR_ICON);
-    mediaEditorIcon_ = LoadPngResource(IDR_MEDIA_EDITOR_ICON);
-    equalizerIcon_ = LoadPngResource(IDR_EQUALIZER_ICON);
-    allToolsIcon_ = LoadPngResource(IDR_ALL_TOOLS_ICON);
-    settingsIcon_ = LoadPngResource(IDR_SETTINGS_ICON);
-    customImageIcon_ = LoadPngResource(IDR_CUSTOM_IMAGE_ICON);
+    autoClickerIconTinted_ = LoadPngResource(IDR_AUTO_CLICKER_ICON);
+    fileConverterIconTinted_ = LoadPngResource(IDR_FILE_CONVERTER_ICON);
+    mediaDownloaderIconTinted_ = LoadPngResource(IDR_MEDIA_DOWNLOADER_ICON);
+    remindersIconTinted_ = LoadPngResource(IDR_REMINDERS_ICON);
+    smartFileTransferIconTinted_ = LoadPngResource(IDR_SMART_FILE_TRANSFER_ICON);
+    macroRecorderIconTinted_ = LoadPngResource(IDR_MACRO_RECORDER_ICON);
+    videoCompressorIconTinted_ = LoadPngResource(IDR_VIDEO_COMPRESSOR_ICON);
+    mediaEditorIconTinted_ = LoadPngResource(IDR_MEDIA_EDITOR_ICON);
+    equalizerIconTinted_ = LoadPngResource(IDR_EQUALIZER_ICON);
+    securityIconTinted_ = LoadPngResource(IDR_SECURITY_ICON);
+    allToolsIconTinted_ = LoadPngResource(IDR_ALL_TOOLS_ICON);
+    settingsIconTinted_ = LoadPngResource(IDR_SETTINGS_ICON);
+    customImageIconTinted_ = LoadPngResource(IDR_CUSTOM_IMAGE_ICON);
+    infoIconTinted_ = LoadPngResource(IDR_INFO_ICON);
     RefreshTintedIconResources();
 }
 
@@ -4846,52 +4993,48 @@ std::unique_ptr<Gdiplus::Bitmap> ToolkitApp::CreateTintedBitmap(Gdiplus::Bitmap*
         bitmap->GetHeight(),
         PixelFormat32bppARGB);
 
-    const float red = static_cast<float>(GetRValue(tint)) / 255.0f;
-    const float green = static_cast<float>(GetGValue(tint)) / 255.0f;
-    const float blue = static_cast<float>(GetBValue(tint)) / 255.0f;
-    Gdiplus::ColorMatrix colorMatrix = {
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        red, green, blue, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 1.0f
-    };
-    Gdiplus::ImageAttributes attributes;
-    attributes.SetColorMatrix(&colorMatrix, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
-
-    Gdiplus::Graphics graphics(tinted.get());
-    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-    Gdiplus::Rect destination(0, 0, bitmap->GetWidth(), bitmap->GetHeight());
-    graphics.DrawImage(
-        bitmap,
-        destination,
-        0,
-        0,
-        bitmap->GetWidth(),
-        bitmap->GetHeight(),
-        Gdiplus::UnitPixel,
-        &attributes);
-
+    // The icon color matrix only depends on alpha. A small lookup avoids
+    // a full GDI+ color transformation per pixel for every palette change.
+    DWORD colors[256]{};
+    for (DWORD alpha = 0; alpha < 256; ++alpha)
+    {
+        const auto channel = [alpha](DWORD value) { return (value * alpha + 127) / 255; };
+        colors[alpha] = (alpha << 24) | (channel(GetRValue(tint)) << 16) |
+            (channel(GetGValue(tint)) << 8) | channel(GetBValue(tint));
+    }
+    const Gdiplus::Rect bounds(0, 0, bitmap->GetWidth(), bitmap->GetHeight());
+    Gdiplus::BitmapData input{}, output{};
+    if (bitmap->LockBits(&bounds, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &input) != Gdiplus::Ok)
+        return nullptr;
+    if (tinted->LockBits(&bounds, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &output) != Gdiplus::Ok)
+    {
+        bitmap->UnlockBits(&input);
+        return nullptr;
+    }
+    for (int y = 0; y < bounds.Height; ++y)
+    {
+        auto src = static_cast<const BYTE*>(input.Scan0) + y * input.Stride;
+        auto dst = reinterpret_cast<DWORD*>(static_cast<BYTE*>(output.Scan0) + y * output.Stride);
+        for (int x = 0; x < bounds.Width; ++x)
+            dst[x] = colors[src[4 * x + 3]];
+    }
+    bitmap->UnlockBits(&input);
+    tinted->UnlockBits(&output);
     return tinted;
 }
 
 void ToolkitApp::RefreshTintedIconResources()
 {
-    autoClickerIconTinted_ = CreateTintedBitmap(autoClickerIcon_.get(), kTextPrimary);
-    fileConverterIconTinted_ = CreateTintedBitmap(fileConverterIcon_.get(), kTextPrimary);
-    mediaDownloaderIconTinted_ = CreateTintedBitmap(mediaDownloaderIcon_.get(), kTextPrimary);
-    remindersIconTinted_ = CreateTintedBitmap(remindersIcon_.get(), kTextPrimary);
-    smartFileTransferIconTinted_ = CreateTintedBitmap(smartFileTransferIcon_.get(), kTextPrimary);
-    macroRecorderIconTinted_ = CreateTintedBitmap(macroRecorderIcon_.get(), kTextPrimary);
-    videoCompressorIconTinted_ = CreateTintedBitmap(videoCompressorIcon_.get(), kTextPrimary);
-    mediaEditorIconTinted_ = CreateTintedBitmap(mediaEditorIcon_.get(), kTextPrimary);
-    equalizerIconTinted_ = CreateTintedBitmap(equalizerIcon_.get(), kTextPrimary);
-    allToolsIconTinted_ = CreateTintedBitmap(allToolsIcon_.get(), kTextPrimary);
-    settingsIconTinted_ = CreateTintedBitmap(settingsIcon_.get(), kTextPrimary);
-    customImageIconTinted_ = CreateTintedBitmap(customImageIcon_.get(), kTextPrimary);
+    // Each tint preserves alpha, so we can reuse the last result as the
+    // next mask without retaining a second copy of every decoded PNG.
+    for (auto* icon : { &autoClickerIconTinted_, &fileConverterIconTinted_, &mediaDownloaderIconTinted_,
+        &remindersIconTinted_, &smartFileTransferIconTinted_, &macroRecorderIconTinted_,
+        &videoCompressorIconTinted_, &mediaEditorIconTinted_, &equalizerIconTinted_,
+        &securityIconTinted_, &allToolsIconTinted_, &settingsIconTinted_, &customImageIconTinted_, &infoIconTinted_ })
+    {
+        if (auto tinted = CreateTintedBitmap(icon->get(), kTextPrimary))
+            *icon = std::move(tinted);
+    }
     InvalidateToolCardCache();
 }
 
@@ -4944,25 +5087,26 @@ std::filesystem::path ToolkitApp::MacroDirectory() const
 
 void ToolkitApp::LoadFavorites()
 {
+    favoriteOrder_.clear();
     std::wifstream file(FavoritesFilePath());
     if (!file)
     {
+        for (const auto& tool : tools_)
+            if (tool.favorite) favoriteOrder_.push_back(tool.id);
         return;
     }
 
-    std::set<std::wstring> favoriteIds;
+    for (auto& tool : tools_) tool.favorite = false;
     std::wstring id;
     while (std::getline(file, id))
     {
-        if (!id.empty())
+        auto tool = std::find_if(tools_.begin(), tools_.end(),
+            [&](const auto& entry) { return entry.id == id; });
+        if (tool != tools_.end() && !tool->favorite)
         {
-            favoriteIds.insert(id);
+            tool->favorite = true;
+            favoriteOrder_.push_back(id);
         }
-    }
-
-    for (ToolDefinition& tool : tools_)
-    {
-        tool.favorite = favoriteIds.find(tool.id) != favoriteIds.end();
     }
 }
 
@@ -4977,13 +5121,7 @@ void ToolkitApp::SaveFavorites() const
         return;
     }
 
-    for (const ToolDefinition& tool : tools_)
-    {
-        if (tool.favorite)
-        {
-            file << tool.id << L'\n';
-        }
-    }
+    for (const auto& id : favoriteOrder_) file << id << L'\n';
 }
 
 void ToolkitApp::LoadWindowSettings()
@@ -5045,6 +5183,7 @@ void ToolkitApp::LoadAppSettings()
 {
     appSettings_.defaultOutputFolder.clear();
     appSettings_.startPage = DefaultStartPage::Favorites;
+    appSettings_.toolGridColumns = rex::ui::kDefaultToolGridColumns;
     appSettings_.clockFormat = ClockFormat::MonthDay24;
     appSettings_.theme = AppTheme::Dark;
     appSettings_.appearance = AppearanceSettings {};
@@ -5054,18 +5193,25 @@ void ToolkitApp::LoadAppSettings()
     appSettings_.smartTransferWebRtcFallback = true;
     appSettings_.smartTransferWebRtcDiagnostics = false;
     appSettings_.smartTransferStunServers = L"stun:stun.l.google.com:19302";
-    appSettings_.mediaEditorExplorerIntegration = true;
-    appSettings_.updateNotificationDismissedUntil = 0;
+    appSettings_.mediaEditorExplorerIntegration = false;
+    appSettings_.updateDismissal = {};
+    appSettings_.lastSeenVersion = APP_VERSION;
 
-    std::wifstream file(AppSettingsFilePath());
-    if (!file)
-    {
-        return;
-    }
+    std::string extensions;
+    recentColors_.clear();
+    recentImages_.clear();
+    appSettings_.global = {};
+    settingsReadOnly_ = !rex::settings::ReadPreferences(AppSettingsFilePath(),loadedPreferences_);
+    if (settingsReadOnly_ || loadedPreferences_.empty()) return;
+    std::wistringstream file(rex::security::Wide(loadedPreferences_));
 
+    // Versions through 0.9.0 saved preferences but no version marker.
+    // A fresh profile has no settings file and starts silently above.
+    if (file.peek() != std::wifstream::traits_type::eof()) appSettings_.lastSeenVersion = L"0.9.0";
     std::wstring line;
     while (std::getline(file, line))
     {
+        if (!line.empty() && line.back()==L'\r') line.pop_back();
         const size_t separator = line.find(L'=');
         if (separator == std::wstring::npos)
         {
@@ -5074,13 +5220,36 @@ void ToolkitApp::LoadAppSettings()
 
         const std::wstring key = line.substr(0, separator);
         const std::wstring value = line.substr(separator + 1);
-        if (key == L"defaultOutputFolder")
+        if (key.rfind(L"global.",0)==0)
+        {
+            auto& prefs=appSettings_.global;
+            if (key==L"global.minimized") prefs.minimized = value != L"0";
+            else if (key==L"global.shortcut" && value.size()==1 && value[0]>=L'A' && value[0]<=L'Z') prefs.shortcut=value[0];
+            else if (key==L"global.checked")
+            {
+                long long when=0;
+                if (std::wistringstream(value)>>when && when>0 && when<=CurrentEpochSeconds()) prefs.checked=when;
+            }
+            else if (value==L"0" || value==L"1")
+                for (auto& option:rex::settings::portable)
+                    if (key.substr(7)==rex::security::Wide(option.key)) prefs.*option.value=value==L"1";
+        }
+        else if (key == L"defaultOutputFolder")
         {
             appSettings_.defaultOutputFolder = value;
         }
         else if (key == L"startPage")
         {
             appSettings_.startPage = value == L"all_tools" ? DefaultStartPage::AllTools : DefaultStartPage::Favorites;
+        }
+        else if (key == L"toolGridColumns")
+        {
+            int columns = 0;
+            std::wistringstream input(value);
+            if (input >> columns && input.eof() && columns >= 1 && columns <= rex::ui::kMaxToolGridColumns)
+            {
+                appSettings_.toolGridColumns = columns;
+            }
         }
         else if (key == L"clockFormat")
         {
@@ -5156,15 +5325,24 @@ void ToolkitApp::LoadAppSettings()
         {
             appSettings_.mediaEditorExplorerIntegration = value == L"1" || value == L"true";
         }
+        else if (key == L"lastSeenVersion")
+        {
+            SemanticVersion parsed;
+            appSettings_.lastSeenVersion = SemanticVersion::TryParse(value, parsed) ? value : APP_VERSION;
+        }
+        else if (key == L"updateNotificationDismissedVersion")
+        {
+            appSettings_.updateDismissal.version = value;
+        }
         else if (key == L"updateNotificationDismissedUntil")
         {
             try
             {
-                appSettings_.updateNotificationDismissedUntil = std::max<long long>(0, std::stoll(value));
+                appSettings_.updateDismissal.until = std::max<long long>(0, std::stoll(value));
             }
             catch (...)
             {
-                appSettings_.updateNotificationDismissedUntil = 0;
+                appSettings_.updateDismissal.until = 0;
             }
         }
         else if (key.rfind(L"appearance.", 0) == 0)
@@ -5197,7 +5375,7 @@ void ToolkitApp::LoadAppSettings()
             else if (key == L"appearance.imageZoom") appearance.imageZoom = integerValue(100, 25, 300);
             else if (key == L"appearance.imageRotation") appearance.imageRotation = integerValue(0, -180, 180);
             else if (key == L"appearance.vignette") appearance.vignette = static_cast<BackgroundVignette>(integerValue(1, 0, 3));
-            else if (key == L"appearance.preset") appearance.preset = static_cast<BackgroundPreset>(integerValue(0, 0, 5));
+            else if (key == L"appearance.preset") appearance.preset = static_cast<BackgroundPreset>(integerValue(0, 0, int(BackgroundPreset::Monochrome)));
             else if (key == L"appearance.protectReadability") appearance.protectReadability = boolValue;
             else if (key == L"appearance.gradientColor1") appearance.gradientColor1 = static_cast<COLORREF>(integerValue(static_cast<int>(RGB(23, 54, 99)), 0, 0xFFFFFF));
             else if (key == L"appearance.gradientColor2") appearance.gradientColor2 = static_cast<COLORREF>(integerValue(static_cast<int>(RGB(18, 20, 28)), 0, 0xFFFFFF));
@@ -5210,21 +5388,41 @@ void ToolkitApp::LoadAppSettings()
             else if (key == L"appearance.highlightColor") appearance.highlightColor = static_cast<COLORREF>(integerValue(static_cast<int>(RGB(83, 147, 245)), 0, 0xFFFFFF));
             else if (key == L"appearance.borderEdgeGlowEnabled") appearance.borderEdgeGlowEnabled = boolValue;
             else if (key == L"appearance.smoothScrollingEnabled") appearance.smoothScrollingEnabled = boolValue;
+            else if (key == L"appearance.studio") extensions=rex::security::Utf8(value);
+            else if (key == L"appearance.recent")
+            {
+                auto data=rex::studio::Parse(rex::security::Utf8(value));
+                if(data.is_array()) for(auto& v:data)
+                {
+                    if(v.is_number_unsigned() && v.get<uint64_t>()<=0xffffff && recentColors_.size()<6) recentColors_.push_back(v.get<COLORREF>());
+                    if(v.is_string() && recentImages_.size()<4)
+                    {
+                        auto name=rex::security::Wide(v.get<std::string>());
+                        if(rex::studio::SafePath(name)) recentImages_.push_back(name);
+                    }
+                }
+            }
         }
     }
+    auto& a=appSettings_.appearance;
+    a.vignetteAlpha=rex::studio::vignetteLevels[int(a.vignette)];
+    auto look=CurrentLook();
+    if(rex::studio::Decode(rex::studio::Parse(extensions),look,true)) a=look.settings;
 }
 
-void ToolkitApp::SaveAppSettings() const
+bool ToolkitApp::SaveAppSettings() const
 {
     const std::wstring settingsDirectory = SettingsDirectory();
     CreateDirectoryW(settingsDirectory.c_str(), nullptr);
 
-    std::wofstream file(AppSettingsFilePath(), std::ios::trunc);
-    if (!file)
-    {
-        return;
-    }
-
+    if (settingsReadOnly_) return false;
+    std::wostringstream file;
+    const auto& prefs=appSettings_.global;
+    file << L"global.minimized=" << prefs.minimized << L'\n'
+         << L"global.checked=" << prefs.checked << L'\n'
+         << L"global.shortcut=" << wchar_t(prefs.shortcut ? prefs.shortcut : '-') << L'\n';
+    for (auto& option:rex::settings::portable)
+        file << L"global." << rex::security::Wide(option.key) << L'=' << (prefs.*option.value) << L'\n';
     std::wstring clock = L"mdy24";
     if (appSettings_.clockFormat == ClockFormat::MonthDay12)
     {
@@ -5262,8 +5460,13 @@ void ToolkitApp::SaveAppSettings() const
         break;
     }
 
+    rex::studio::Json recent=recentColors_;
+    for(const auto& path:recentImages_) recent.push_back(rex::security::Utf8(path));
+    file << L"appearance.studio=" << rex::security::Wide(rex::studio::Encode(CurrentLook(),true).dump()) << L'\n'
+        << L"appearance.recent=" << rex::security::Wide(recent.dump()) << L'\n';
     file << L"defaultOutputFolder=" << appSettings_.defaultOutputFolder.wstring() << L'\n'
         << L"startPage=" << (appSettings_.startPage == DefaultStartPage::AllTools ? L"all_tools" : L"favorites") << L'\n'
+        << L"toolGridColumns=" << appSettings_.toolGridColumns << L'\n'
         << L"clockFormat=" << clock << L'\n'
         << L"theme=" << theme << L'\n'
         << L"minimizeToTrayOnClose=" << (appSettings_.minimizeToTrayOnClose ? L"1" : L"0") << L'\n'
@@ -5273,7 +5476,9 @@ void ToolkitApp::SaveAppSettings() const
         << L"smartTransferWebRtcDiagnostics=" << (appSettings_.smartTransferWebRtcDiagnostics ? L"1" : L"0") << L'\n'
         << L"smartTransferStunServers=" << appSettings_.smartTransferStunServers << L'\n'
         << L"mediaEditorExplorerIntegration=" << (appSettings_.mediaEditorExplorerIntegration ? L"1" : L"0") << L'\n'
-        << L"updateNotificationDismissedUntil=" << appSettings_.updateNotificationDismissedUntil << L'\n'
+        << L"lastSeenVersion=" << appSettings_.lastSeenVersion << L'\n'
+        << L"updateNotificationDismissedVersion=" << appSettings_.updateDismissal.version << L'\n'
+        << L"updateNotificationDismissedUntil=" << appSettings_.updateDismissal.until << L'\n'
         << L"appearance.backgroundType=" << static_cast<int>(appSettings_.appearance.backgroundType) << L'\n'
         << L"appearance.backgroundEnabled=" << (appSettings_.appearance.backgroundEnabled ? 1 : 0) << L'\n'
         << L"appearance.imageRelativePath=" << appSettings_.appearance.imageRelativePath << L'\n'
@@ -5302,17 +5507,7 @@ void ToolkitApp::SaveAppSettings() const
         << L"appearance.highlightColor=" << static_cast<unsigned long>(appSettings_.appearance.highlightColor) << L'\n'
         << L"appearance.borderEdgeGlowEnabled=" << (appSettings_.appearance.borderEdgeGlowEnabled ? 1 : 0) << L'\n'
         << L"appearance.smoothScrollingEnabled=" << (appSettings_.appearance.smoothScrollingEnabled ? 1 : 0) << L'\n';
-}
-
-void ToolkitApp::ApplyStartupRegistration()
-{
-    if (!appSettings_.startWithWindowsToTray)
-    {
-        return;
-    }
-
-    std::wstring ignoredError;
-    SetStartWithWindowsRegistration(true, ignoredError);
+    return file.good() && rex::settings::WritePreferences(AppSettingsFilePath(),rex::security::Utf8(file.str()),loadedPreferences_);
 }
 
 bool ToolkitApp::SetStartWithWindowsRegistration(bool enabled, std::wstring& errorMessage) const
@@ -5406,7 +5601,7 @@ std::wstring ToolkitApp::StartupLaunchCommand() const
         return L"";
     }
 
-    return L"\"" + executablePath.wstring() + L"\" --minimized-to-tray";
+    return L"\"" + executablePath.wstring() + (appSettings_.global.minimized ? L"\" --minimized-to-tray" : L"\"");
 }
 
 std::filesystem::path ToolkitApp::AppExecutablePath() const
@@ -5883,7 +6078,7 @@ void ToolkitApp::RecalculateLayout()
     };
 
     dateTimeRect_ = {
-        std::max(settingsNavRect_.right + Dips(20), headerRect_.right - Dips(250)),
+        std::max(settingsNavRect_.right + Dips(20), headerRect_.right - Dips(400)),
         headerRect_.top,
         headerRect_.right - Dips(28),
         headerRect_.bottom
@@ -5895,7 +6090,7 @@ void ToolkitApp::RecalculateLayout()
         hasUpdateResult_ &&
         updateResult_.status == UpdateCheckStatus::UpdateAvailable;
     const bool showNotificationBanner = showReminderBanner || showUpdateBanner;
-    const int notificationBannerHeight = showNotificationBanner ? Dips(54) : 0;
+    const int notificationBannerHeight = showReminderBanner ? Dips(64) : (showNotificationBanner ? Dips(54) : 0);
     reminderBannerRect_ = showNotificationBanner
         ? RECT {
             clientRect_.left,
@@ -5904,12 +6099,26 @@ void ToolkitApp::RecalculateLayout()
             headerRect_.bottom + notificationBannerHeight
         }
         : RECT {};
-    reminderBannerCloseButtonRect_ = showReminderBanner
-        ? RECT { reminderBannerRect_.right - Dips(42), reminderBannerRect_.top + Dips(10), reminderBannerRect_.right - Dips(14), reminderBannerRect_.bottom - Dips(10) }
-        : RECT {};
     reminderBannerViewButtonRect_ = {};
     reminderBannerCompleteButtonRect_ = {};
     reminderBannerSnoozeButtonRect_ = {};
+    if (showReminderBanner)
+    {
+        const int actionHeight = Dips(34);
+        const int actionGap = Dips(8);
+        const int actionGroupWidth = Dips(112) + Dips(112) + Dips(76) + actionGap * 2;
+        const int actionTop = reminderBannerRect_.top + (notificationBannerHeight - actionHeight) / 2;
+        int actionLeft = reminderBannerRect_.right - Dips(24) - actionGroupWidth;
+        auto actionRect = [&](int width)
+        {
+            RECT rect { actionLeft, actionTop, actionLeft + Dips(width), actionTop + actionHeight };
+            actionLeft = rect.right + actionGap;
+            return rect;
+        };
+        reminderBannerCompleteButtonRect_ = actionRect(112);
+        reminderBannerSnoozeButtonRect_ = actionRect(112);
+        reminderBannerViewButtonRect_ = actionRect(76);
+    }
     updateBannerCloseButtonRect_ = showUpdateBanner
         ? RECT { reminderBannerRect_.right - Dips(42), reminderBannerRect_.top + Dips(10), reminderBannerRect_.right - Dips(14), reminderBannerRect_.bottom - Dips(10) }
         : RECT {};
@@ -5926,16 +6135,19 @@ void ToolkitApp::RecalculateLayout()
 
     const int contentTop = contentRect_.top - scrollOffsetY_;
     const int contentMargin = Dips(42);
-    const int homeAvailableWidth = std::max(
-        1,
-        static_cast<int>(contentRect_.right - contentRect_.left) - contentMargin * 2);
-    const int homeContentWidth = std::min(homeAvailableWidth, Dips(kHomeContentMaxWidthDip));
-    const int homeContentLeft = contentRect_.left +
-        (static_cast<int>(contentRect_.right - contentRect_.left) - homeContentWidth) / 2;
+    RECT toolGridArea = contentRect_;
+    InflateRect(&toolGridArea, -contentMargin, 0);
+    toolGridArea.top = contentTop + Dips(currentPage_ == Page::AllTools ? 198 : 124);
+    const auto& appearance=appSettings_.appearance;
+    const int gap=12+6*appearance.density;
+    const int gridColumns=appearance.automaticColumns
+        ? std::clamp(int(toolGridArea.right-toolGridArea.left+Dips(gap))/Dips(268+appearance.density*26+gap),1,rex::ui::kMaxToolGridColumns)
+        : appSettings_.toolGridColumns;
+    toolGrid_=rex::ui::CalculateToolGridLayout(toolGridArea,gridColumns,dpi_,gap);
     allToolsSearchRect_ = {
-        homeContentLeft,
+        toolGrid_.left,
         contentTop + Dips(96),
-        homeContentLeft + homeContentWidth,
+        toolGrid_.left + toolGrid_.Width(),
         contentTop + Dips(140)
     };
     allToolsSearchEditRect_ = {
@@ -5949,6 +6161,18 @@ void ToolkitApp::RecalculateLayout()
         contentTop + Dips(kToolHeaderTopDip),
         contentRect_.left + contentMargin + Dips(128),
         contentTop + Dips(kToolHeaderTopDip + 34)
+    };
+    if (currentPage_==Page::Tool && currentTool_==ToolKind::Security)
+    {
+        backButtonRect_.right=backButtonRect_.left+Dips(144);
+        backButtonRect_.top-=Dips(6);
+        backButtonRect_.bottom=backButtonRect_.top+Dips(46);
+    }
+    toolInfoButtonRect_ = {
+        contentRect_.right - contentMargin - Dips(42),
+        contentTop + Dips(kToolHeaderTopDip - 4),
+        contentRect_.right - contentMargin,
+        contentTop + Dips(kToolHeaderTopDip + 38)
     };
 
     const int panelLeft = contentRect_.left + contentMargin;
@@ -6871,864 +7095,6 @@ void ToolkitApp::RecalculateLayout()
         smartTransferDownloadButtonRect_.bottom + Dips(20),
         transferRight,
         smartTransferDownloadButtonRect_.bottom + Dips(28)
-    };
-
-    const int settingsLeft = contentRect_.left + contentMargin;
-    const int settingsTop = contentTop + Dips(132);
-    const int settingsRailWidth = Dips(220);
-    const int settingsRailItemHeight = Dips(44);
-    const int settingsRailGap = Dips(10);
-    settingsGeneralTabRect_ = {
-        settingsLeft + Dips(14),
-        settingsTop + Dips(18),
-        settingsLeft + settingsRailWidth - Dips(14),
-        settingsTop + Dips(18) + settingsRailItemHeight
-    };
-    settingsEqualizerTabRect_ = {
-        settingsGeneralTabRect_.left,
-        settingsGeneralTabRect_.bottom + settingsRailGap,
-        settingsGeneralTabRect_.right,
-        settingsGeneralTabRect_.bottom + settingsRailGap + settingsRailItemHeight
-    };
-    settingsMacroRecorderTabRect_ = {
-        0,
-        0,
-        0,
-        0
-    };
-    settingsAppearanceTabRect_ = {
-        settingsGeneralTabRect_.left,
-        settingsEqualizerTabRect_.bottom + settingsRailGap,
-        settingsGeneralTabRect_.right,
-        settingsEqualizerTabRect_.bottom + settingsRailGap + settingsRailItemHeight
-    };
-    settingsUpdatesTabRect_ = {
-        settingsGeneralTabRect_.left,
-        settingsAppearanceTabRect_.bottom + settingsRailGap,
-        settingsGeneralTabRect_.right,
-        settingsAppearanceTabRect_.bottom + settingsRailGap + settingsRailItemHeight
-    };
-    settingsAboutTabRect_ = {
-        settingsGeneralTabRect_.left,
-        settingsUpdatesTabRect_.bottom + settingsRailGap,
-        settingsGeneralTabRect_.right,
-        settingsUpdatesTabRect_.bottom + settingsRailGap + settingsRailItemHeight
-    };
-
-    const int settingsContentLeft = settingsLeft + settingsRailWidth + Dips(18);
-    const int settingsContentRight = contentRect_.right - contentMargin;
-    const int settingsControlLeft = settingsContentLeft + Dips(28);
-    const int settingsControlRight = settingsContentRight - Dips(28);
-    settingsDefaultFolderRect_ = {
-        settingsControlLeft,
-        settingsTop + Dips(134),
-        settingsControlRight - Dips(132),
-        settingsTop + Dips(174)
-    };
-    settingsBrowseDefaultFolderButtonRect_ = {
-        settingsDefaultFolderRect_.right + Dips(12),
-        settingsDefaultFolderRect_.top,
-        settingsControlRight,
-        settingsDefaultFolderRect_.bottom
-    };
-    settingsStartPageButtonRect_ = {
-        settingsControlLeft,
-        settingsDefaultFolderRect_.bottom + Dips(72),
-        settingsControlLeft + Dips(240),
-        settingsDefaultFolderRect_.bottom + Dips(112)
-    };
-    settingsMinimizeToTrayToggleRect_ = {
-        settingsControlLeft,
-        settingsStartPageButtonRect_.bottom + Dips(62),
-        settingsControlLeft + Dips(340),
-        settingsStartPageButtonRect_.bottom + Dips(98)
-    };
-    settingsStartWithWindowsToggleRect_ = {
-        settingsControlLeft,
-        settingsMinimizeToTrayToggleRect_.bottom + Dips(70),
-        settingsControlLeft + Dips(420),
-        settingsMinimizeToTrayToggleRect_.bottom + Dips(106)
-    };
-    settingsExplorerContextToggleRect_ = {
-        settingsControlLeft,
-        settingsStartWithWindowsToggleRect_.bottom + Dips(70),
-        settingsControlRight,
-        settingsStartWithWindowsToggleRect_.bottom + Dips(106)
-    };
-    settingsBetaFeaturesToggleRect_ = {
-        settingsControlLeft,
-        settingsExplorerContextToggleRect_.bottom + Dips(70),
-        settingsControlLeft + Dips(420),
-        settingsExplorerContextToggleRect_.bottom + Dips(106)
-    };
-    const int equalizerColumnGap = Dips(20);
-    const int equalizerColumnWidth =
-        std::max(1, (settingsControlRight - settingsControlLeft - equalizerColumnGap) / 2);
-    const int equalizerRightColumn = settingsControlLeft + equalizerColumnWidth + equalizerColumnGap;
-    const int equalizerCardInset = Dips(14);
-    const int equalizerFirstRow = settingsTop + Dips(128);
-    const int equalizerRowGap = Dips(104);
-    settingsEqualizerStartupToggleRect_ = {
-        settingsControlLeft + equalizerCardInset,
-        equalizerFirstRow,
-        settingsControlLeft + equalizerColumnWidth - equalizerCardInset,
-        equalizerFirstRow + Dips(36)
-    };
-    settingsEqualizerRememberDeviceToggleRect_ = {
-        equalizerRightColumn + equalizerCardInset,
-        equalizerFirstRow,
-        settingsControlRight - equalizerCardInset,
-        equalizerFirstRow + Dips(36)
-    };
-    settingsEqualizerAutoApplyToggleRect_ = {
-        settingsControlLeft + equalizerCardInset,
-        equalizerFirstRow + equalizerRowGap,
-        settingsControlLeft + equalizerColumnWidth - equalizerCardInset,
-        equalizerFirstRow + equalizerRowGap + Dips(36)
-    };
-    settingsEqualizerPreventClippingToggleRect_ = {
-        equalizerRightColumn + equalizerCardInset,
-        settingsEqualizerAutoApplyToggleRect_.top,
-        settingsControlRight - equalizerCardInset,
-        settingsEqualizerAutoApplyToggleRect_.bottom
-    };
-    settingsEqualizerTrayToggleRect_ = {
-        settingsControlLeft + equalizerCardInset,
-        equalizerFirstRow + equalizerRowGap * 2,
-        settingsControlLeft + equalizerColumnWidth - equalizerCardInset,
-        equalizerFirstRow + equalizerRowGap * 2 + Dips(36)
-    };
-    settingsEqualizerTechnicalToggleRect_ = {
-        equalizerRightColumn + equalizerCardInset,
-        settingsEqualizerTrayToggleRect_.top,
-        settingsControlRight - equalizerCardInset,
-        settingsEqualizerTrayToggleRect_.bottom
-    };
-    const int equalizerButtonTop = settingsTop + Dips(516);
-    const int equalizerButtonGap = Dips(12);
-    const int equalizerButtonCount = appSettings_.betaFeaturesEnabled ? 3 : 2;
-    const int equalizerButtonWidth =
-        std::max(1, (settingsControlRight - settingsControlLeft -
-            equalizerButtonGap * (equalizerButtonCount - 1)) / equalizerButtonCount);
-    settingsEqualizerSetupButtonRect_ = {
-        settingsControlLeft,
-        equalizerButtonTop,
-        settingsControlLeft + equalizerButtonWidth,
-        equalizerButtonTop + Dips(42)
-    };
-    settingsEqualizerProfilesButtonRect_ = {
-        settingsEqualizerSetupButtonRect_.right + equalizerButtonGap,
-        equalizerButtonTop,
-        appSettings_.betaFeaturesEnabled
-            ? settingsEqualizerSetupButtonRect_.right + equalizerButtonGap + equalizerButtonWidth
-            : settingsControlRight,
-        equalizerButtonTop + Dips(42)
-    };
-    if (appSettings_.betaFeaturesEnabled)
-    {
-        settingsEqualizerDiagnosticsButtonRect_ = {
-            settingsEqualizerProfilesButtonRect_.right + equalizerButtonGap,
-            equalizerButtonTop,
-            settingsControlRight,
-            equalizerButtonTop + Dips(42)
-        };
-    }
-    else
-    {
-        settingsEqualizerDiagnosticsButtonRect_ = {};
-    }
-    const int settingsMacroColumnGap = Dips(18);
-    const int settingsMacroColumnWidth = std::max(Dips(180), (settingsControlRight - settingsControlLeft - settingsMacroColumnGap) / 2);
-    const int settingsMacroRightColumnLeft = settingsControlLeft + settingsMacroColumnWidth + settingsMacroColumnGap;
-    settingsMacroRecordHotkeyButtonRect_ = {
-        settingsControlLeft,
-        settingsTop + Dips(134),
-        settingsControlLeft + settingsMacroColumnWidth,
-        settingsTop + Dips(174)
-    };
-    settingsMacroPlayHotkeyButtonRect_ = {
-        settingsMacroRightColumnLeft,
-        settingsMacroRecordHotkeyButtonRect_.top,
-        settingsControlRight,
-        settingsMacroRecordHotkeyButtonRect_.bottom
-    };
-    settingsMacroStopHotkeyButtonRect_ = {
-        settingsControlLeft,
-        settingsMacroRecordHotkeyButtonRect_.bottom + Dips(72),
-        settingsControlLeft + settingsMacroColumnWidth,
-        settingsMacroRecordHotkeyButtonRect_.bottom + Dips(112)
-    };
-    settingsMacroMouseModeButtonRect_ = {
-        settingsMacroRightColumnLeft,
-        settingsMacroStopHotkeyButtonRect_.top,
-        settingsControlRight,
-        settingsMacroStopHotkeyButtonRect_.bottom
-    };
-    settingsMacroCaptureRateButtonRect_ = {
-        settingsControlLeft,
-        settingsMacroStopHotkeyButtonRect_.bottom + Dips(72),
-        settingsControlLeft + settingsMacroColumnWidth,
-        settingsMacroStopHotkeyButtonRect_.bottom + Dips(112)
-    };
-    settingsMacroPlaybackSpeedButtonRect_ = {
-        settingsMacroRightColumnLeft,
-        settingsMacroCaptureRateButtonRect_.top,
-        settingsControlRight,
-        settingsMacroCaptureRateButtonRect_.bottom
-    };
-    settingsMacroStartDelayButtonRect_ = {
-        settingsControlLeft,
-        settingsMacroCaptureRateButtonRect_.bottom + Dips(72),
-        settingsControlLeft + settingsMacroColumnWidth,
-        settingsMacroCaptureRateButtonRect_.bottom + Dips(112)
-    };
-    settingsMacroLoopToggleRect_ = {
-        settingsMacroRightColumnLeft,
-        settingsMacroStartDelayButtonRect_.top,
-        settingsControlRight,
-        settingsMacroStartDelayButtonRect_.top + Dips(36)
-    };
-    settingsMacroTargetToggleRect_ = {
-        settingsMacroRightColumnLeft,
-        settingsMacroLoopToggleRect_.bottom + Dips(16),
-        settingsControlRight,
-        settingsMacroLoopToggleRect_.bottom + Dips(52)
-    };
-    const int appearanceWidth = std::max(1, settingsControlRight - settingsControlLeft);
-    const int appearanceSectionGap = Dips(28);
-    const int appearanceTabsTop = settingsTop + Dips(106);
-    const int appearanceTabGap = Dips(10);
-    const int appearanceTabWidth = std::max(
-        Dips(112),
-        (appearanceWidth - appearanceTabGap * 2) / 3);
-    for (size_t index = 0; index < settingsAppearancePageTabRects_.size(); ++index)
-    {
-        const int tabLeft = settingsControlLeft +
-            static_cast<int>(index) * (appearanceTabWidth + appearanceTabGap);
-        settingsAppearancePageTabRects_[index] = {
-            tabLeft,
-            appearanceTabsTop,
-            index + 1 == settingsAppearancePageTabRects_.size()
-                ? settingsControlRight
-                : tabLeft + appearanceTabWidth,
-            appearanceTabsTop + Dips(46)
-        };
-    }
-    const int appearanceStart =
-        settingsAppearancePageTabRects_.front().bottom + Dips(28);
-    auto appearanceTrack = [&](int left, int right, int top)
-    {
-        return RECT { left, top, right, top + Dips(8) };
-    };
-    auto appearanceThumb = [&](const RECT& track, int value, int minimum, int maximum)
-    {
-        if (track.right <= track.left || maximum <= minimum)
-        {
-            return RECT {};
-        }
-        const int center = track.left + MulDiv(std::clamp(value, minimum, maximum) - minimum, track.right - track.left, maximum - minimum);
-        return RECT { center - Dips(8), track.top - Dips(6), center + Dips(8), track.bottom + Dips(6) };
-    };
-
-    settingsThemeButtonRect_ = {};
-    settingsBackgroundTypeButtonRect_ = {};
-    settingsAppearanceThemeSectionRect_ = {
-        settingsControlLeft,
-        appearanceStart,
-        settingsControlRight,
-        appearanceStart
-    };
-    settingsUseDefaultThemeButtonRect_ = {
-        settingsControlRight - Dips(142),
-        settingsAppearanceThemeSectionRect_.top + Dips(6),
-        settingsControlRight,
-        settingsAppearanceThemeSectionRect_.top + Dips(44)
-    };
-
-    const int themeCardGap = Dips(10);
-    const int themeColumns = appearanceWidth >= Dips(780) ? 6 : 3;
-    const int themeCardWidth = std::max(
-        Dips(96),
-        (appearanceWidth - themeCardGap * (themeColumns - 1)) / themeColumns);
-    const int themeCardHeight = Dips(64);
-    const int themeCardsTop = settingsAppearanceThemeSectionRect_.top + Dips(68);
-    for (size_t index = 0; index < settingsThemePresetRects_.size(); ++index)
-    {
-        const int column = static_cast<int>(index) % themeColumns;
-        const int row = static_cast<int>(index) / themeColumns;
-        const int left = settingsControlLeft + column * (themeCardWidth + themeCardGap);
-        const int right = column == themeColumns - 1
-            ? settingsControlRight
-            : left + themeCardWidth;
-        settingsThemePresetRects_[index] = {
-            left,
-            themeCardsTop + row * (themeCardHeight + themeCardGap),
-            right,
-            themeCardsTop + row * (themeCardHeight + themeCardGap) + themeCardHeight
-        };
-    }
-    const int themeCardsBottom = settingsThemePresetRects_.back().bottom;
-    const int clockRowTop = themeCardsBottom + Dips(46);
-    const int clockGap = Dips(14);
-    const int clockWidth = std::max(Dips(180), (appearanceWidth - clockGap) / 2);
-    settingsClockFormatButtonRect_ = {
-        settingsControlLeft,
-        clockRowTop,
-        std::min(settingsControlRight, settingsControlLeft + clockWidth),
-        clockRowTop + Dips(42)
-    };
-    settingsClockPreviewRect_ = {
-        settingsClockFormatButtonRect_.right + clockGap,
-        settingsClockFormatButtonRect_.top,
-        settingsControlRight,
-        settingsClockFormatButtonRect_.bottom
-    };
-    settingsAppearanceThemeSectionRect_.bottom = settingsClockFormatButtonRect_.bottom + Dips(26);
-
-    settingsAppearanceBackgroundSectionRect_ = {
-        settingsControlLeft,
-        appearanceStart,
-        settingsControlRight,
-        appearanceStart
-    };
-    const int backgroundModeGap = Dips(12);
-    const int backgroundModeTop = settingsAppearanceBackgroundSectionRect_.top + Dips(70);
-    const int backgroundModeWidth = std::max(Dips(120), (appearanceWidth - backgroundModeGap * 2) / 3);
-    for (size_t index = 0; index < settingsBackgroundModeRects_.size(); ++index)
-    {
-        const int left = settingsControlLeft + static_cast<int>(index) * (backgroundModeWidth + backgroundModeGap);
-        settingsBackgroundModeRects_[index] = {
-            left,
-            backgroundModeTop,
-            index + 1 == settingsBackgroundModeRects_.size() ? settingsControlRight : left + backgroundModeWidth,
-            backgroundModeTop + Dips(74)
-        };
-    }
-
-    const bool customImageAppearance = appSettings_.appearance.backgroundType == BackgroundType::CustomImage;
-    const bool gradientAppearance = appSettings_.appearance.backgroundType == BackgroundType::Gradient;
-    const bool customBackgroundAppearance = customImageAppearance || gradientAppearance;
-    const int backgroundActionTop = settingsBackgroundModeRects_.front().bottom + Dips(16);
-    if (customImageAppearance)
-    {
-        settingsBackgroundChooseButtonRect_ = {
-            settingsControlLeft,
-            backgroundActionTop,
-            settingsControlLeft + Dips(150),
-            backgroundActionTop + Dips(42)
-        };
-        settingsBackgroundRemoveButtonRect_ = {
-            settingsBackgroundChooseButtonRect_.right + Dips(10),
-            backgroundActionTop,
-            settingsBackgroundChooseButtonRect_.right + Dips(144),
-            backgroundActionTop + Dips(42)
-        };
-    }
-    else
-    {
-        settingsBackgroundChooseButtonRect_ = {};
-        settingsBackgroundRemoveButtonRect_ = {};
-    }
-    settingsBackgroundEnabledToggleRect_ = customBackgroundAppearance
-        ? RECT {
-            std::max(settingsControlLeft, settingsControlRight - Dips(238)),
-            backgroundActionTop + Dips(2),
-            settingsControlRight,
-            backgroundActionTop + Dips(40)
-        }
-        : RECT {};
-
-    const int backgroundWorkspaceTop = backgroundActionTop + Dips(60);
-    const int workspaceGap = Dips(18);
-    const bool splitAppearanceWorkspace = customBackgroundAppearance && appearanceWidth >= Dips(1050);
-    const int editorHeight = customImageAppearance ? Dips(366) : gradientAppearance ? Dips(460) : 0;
-    int previewColumnWidth = splitAppearanceWorkspace
-        ? (appearanceWidth - workspaceGap) * 3 / 5
-        : appearanceWidth;
-    if (!customBackgroundAppearance)
-    {
-        previewColumnWidth = std::min(appearanceWidth, Dips(980));
-    }
-    const int windowWidth = std::max(1L, clientRect_.right - clientRect_.left);
-    const int windowHeight = std::max(1L, clientRect_.bottom - clientRect_.top);
-    const int previewAreaWidth = splitAppearanceWorkspace
-        ? previewColumnWidth
-        : appearanceWidth;
-    if (customImageAppearance)
-    {
-        int canvasWidth = std::max(1, previewAreaWidth - Dips(24));
-        int canvasHeight = MulDiv(canvasWidth, windowHeight, windowWidth);
-        const int canvasMaximumHeight = splitAppearanceWorkspace ? Dips(350) : Dips(330);
-        if (canvasHeight > canvasMaximumHeight)
-        {
-            canvasHeight = canvasMaximumHeight;
-            canvasWidth = std::max(1, MulDiv(canvasHeight, windowWidth, windowHeight));
-        }
-        const int previewWidth = canvasWidth + Dips(24);
-        const int previewLeft = settingsControlLeft + (previewAreaWidth - previewWidth) / 2;
-        settingsAppearancePreviewRect_ = {
-            previewLeft,
-            backgroundWorkspaceTop,
-            previewLeft + previewWidth,
-            backgroundWorkspaceTop + Dips(58) + canvasHeight + Dips(96)
-        };
-        settingsAppearancePreviewCanvasRect_ = {
-            settingsAppearancePreviewRect_.left + Dips(12),
-            settingsAppearancePreviewRect_.top + Dips(58),
-            settingsAppearancePreviewRect_.right - Dips(12),
-            settingsAppearancePreviewRect_.top + Dips(58) + canvasHeight
-        };
-    }
-    else
-    {
-        int previewWidth = std::max(1, previewColumnWidth);
-        int previewHeight = MulDiv(previewWidth, windowHeight, windowWidth);
-        const int previewMaximumHeight = splitAppearanceWorkspace ? Dips(460) : Dips(390);
-        if (previewHeight > previewMaximumHeight)
-        {
-            previewHeight = previewMaximumHeight;
-            previewWidth = std::max(1, MulDiv(previewHeight, windowWidth, windowHeight));
-        }
-        const int previewLeft = settingsControlLeft + (previewAreaWidth - previewWidth) / 2;
-        settingsAppearancePreviewRect_ = {
-            previewLeft,
-            backgroundWorkspaceTop,
-            previewLeft + previewWidth,
-            backgroundWorkspaceTop + previewHeight
-        };
-        settingsAppearancePreviewCanvasRect_ = settingsAppearancePreviewRect_;
-    }
-
-    if (customBackgroundAppearance)
-    {
-        settingsAppearanceEditorRect_ = splitAppearanceWorkspace
-            ? RECT {
-                settingsControlLeft + previewColumnWidth + workspaceGap,
-                backgroundWorkspaceTop,
-                settingsControlRight,
-                backgroundWorkspaceTop + editorHeight
-            }
-            : RECT {
-                settingsControlLeft,
-                settingsAppearancePreviewRect_.bottom + workspaceGap,
-                settingsControlRight,
-                settingsAppearancePreviewRect_.bottom + workspaceGap + editorHeight
-            };
-    }
-    else
-    {
-        settingsAppearanceEditorRect_ = {};
-    }
-
-    settingsAppearancePreviewFitButtonRect_ = {};
-    settingsAppearancePreviewCenterButtonRect_ = {};
-    settingsAppearancePreviewResetButtonRect_ = {};
-    settingsAppearancePreviewRotateLeftButtonRect_ = {};
-    settingsAppearancePreviewRotateRightButtonRect_ = {};
-    settingsAppearanceImageRotationTrackRect_ = {};
-    settingsAppearanceImageRotationThumbRect_ = {};
-    settingsAppearanceImageZoomTrackRect_ = {};
-    settingsAppearanceImageZoomThumbRect_ = {};
-    settingsBackgroundPresetButtonRect_ = {};
-    settingsBackgroundOpacityTrackRect_ = {};
-    settingsBackgroundOpacityThumbRect_ = {};
-    settingsBackgroundBlurTrackRect_ = {};
-    settingsBackgroundBlurThumbRect_ = {};
-    settingsBackgroundDarkenTrackRect_ = {};
-    settingsBackgroundDarkenThumbRect_ = {};
-    settingsBackgroundTintTrackRect_ = {};
-    settingsBackgroundTintThumbRect_ = {};
-    settingsBackgroundBlendToggleRect_ = {};
-    settingsBackgroundReadabilityToggleRect_ = {};
-    settingsBackgroundVignetteButtonRect_ = {};
-    settingsGradientColor1ButtonRect_ = {};
-    settingsGradientColor2ButtonRect_ = {};
-    settingsGradientDirectionButtonRect_ = {};
-    settingsGradientBlendToggleRect_ = {};
-    settingsGradientIntensityTrackRect_ = {};
-    settingsGradientIntensityThumbRect_ = {};
-    settingsBackgroundScaleButtonRect_ = {};
-    settingsBackgroundPositionButtonRect_ = {};
-    settingsBackgroundOffsetXTrackRect_ = {};
-    settingsBackgroundOffsetXThumbRect_ = {};
-    settingsBackgroundOffsetYTrackRect_ = {};
-    settingsBackgroundOffsetYThumbRect_ = {};
-
-    if (customBackgroundAppearance)
-    {
-        const int editorPad = Dips(20);
-        const int editorLeft = settingsAppearanceEditorRect_.left + editorPad;
-        const int editorRight = settingsAppearanceEditorRect_.right - editorPad;
-        const int editorWidth = std::max(1, editorRight - editorLeft);
-        const int editorColumnGap = Dips(16);
-        const int editorColumnWidth = std::max(Dips(120), (editorWidth - editorColumnGap) / 2);
-        const int editorRightColumn = editorLeft + editorColumnWidth + editorColumnGap;
-        const int topControlTop = settingsAppearanceEditorRect_.top + Dips(104);
-
-        settingsBackgroundPresetButtonRect_ = {
-            editorLeft,
-            topControlTop,
-            editorLeft + editorColumnWidth,
-            topControlTop + Dips(42)
-        };
-        settingsBackgroundVignetteButtonRect_ = {
-            editorRightColumn,
-            topControlTop,
-            editorRight,
-            topControlTop + Dips(42)
-        };
-
-        if (customImageAppearance)
-        {
-            const int rotationButtonSize = Dips(34);
-            const int rotationValueWidth = Dips(58);
-            const int footerFirstRowTop = settingsAppearancePreviewCanvasRect_.bottom + Dips(10);
-            settingsAppearancePreviewRotateRightButtonRect_ = {
-                settingsAppearancePreviewRect_.right - Dips(14) - rotationButtonSize,
-                footerFirstRowTop,
-                settingsAppearancePreviewRect_.right - Dips(14),
-                footerFirstRowTop + rotationButtonSize
-            };
-            settingsAppearanceImageRotationTrackRect_ = {
-                settingsAppearancePreviewRotateRightButtonRect_.left - Dips(6) - rotationValueWidth,
-                footerFirstRowTop,
-                settingsAppearancePreviewRotateRightButtonRect_.left - Dips(6),
-                footerFirstRowTop + rotationButtonSize
-            };
-            settingsAppearancePreviewRotateLeftButtonRect_ = {
-                settingsAppearanceImageRotationTrackRect_.left - Dips(6) - rotationButtonSize,
-                footerFirstRowTop,
-                settingsAppearanceImageRotationTrackRect_.left - Dips(6),
-                footerFirstRowTop + rotationButtonSize
-            };
-
-            settingsAppearanceImageZoomTrackRect_ = appearanceTrack(
-                settingsAppearancePreviewRect_.left + Dips(72),
-                settingsAppearancePreviewRotateLeftButtonRect_.left - Dips(66),
-                footerFirstRowTop + Dips(13));
-            settingsAppearanceImageZoomThumbRect_ = appearanceThumb(
-                settingsAppearanceImageZoomTrackRect_,
-                appSettings_.appearance.imageZoom,
-                25,
-                300);
-
-            const int transformButtonWidth = Dips(80);
-            const int transformButtonGap = Dips(8);
-            const int transformTop = footerFirstRowTop + Dips(44);
-            settingsAppearancePreviewFitButtonRect_ = {
-                settingsAppearancePreviewRect_.left + Dips(14),
-                transformTop,
-                settingsAppearancePreviewRect_.left + Dips(14) + transformButtonWidth,
-                transformTop + Dips(34)
-            };
-            settingsAppearancePreviewCenterButtonRect_ = {
-                settingsAppearancePreviewFitButtonRect_.right + transformButtonGap,
-                transformTop,
-                settingsAppearancePreviewFitButtonRect_.right + transformButtonGap + transformButtonWidth,
-                transformTop + Dips(34)
-            };
-            settingsAppearancePreviewResetButtonRect_ = {
-                settingsAppearancePreviewCenterButtonRect_.right + transformButtonGap,
-                transformTop,
-                settingsAppearancePreviewCenterButtonRect_.right + transformButtonGap + transformButtonWidth,
-                transformTop + Dips(34)
-            };
-
-            const int sliderTop = settingsBackgroundPresetButtonRect_.bottom + Dips(58);
-            settingsBackgroundOpacityTrackRect_ = appearanceTrack(editorLeft, editorLeft + editorColumnWidth, sliderTop);
-            settingsBackgroundOpacityThumbRect_ = appearanceThumb(settingsBackgroundOpacityTrackRect_, appSettings_.appearance.opacity, 0, 100);
-            settingsBackgroundBlurTrackRect_ = appearanceTrack(editorRightColumn, editorRight, sliderTop);
-            settingsBackgroundBlurThumbRect_ = appearanceThumb(settingsBackgroundBlurTrackRect_, appSettings_.appearance.blur, 0, 40);
-            settingsBackgroundDarkenTrackRect_ = appearanceTrack(editorLeft, editorLeft + editorColumnWidth, sliderTop + Dips(64));
-            settingsBackgroundDarkenThumbRect_ = appearanceThumb(settingsBackgroundDarkenTrackRect_, appSettings_.appearance.darken, 0, 90);
-            settingsBackgroundTintTrackRect_ = appearanceTrack(editorRightColumn, editorRight, sliderTop + Dips(64));
-            settingsBackgroundTintThumbRect_ = appearanceThumb(settingsBackgroundTintTrackRect_, appSettings_.appearance.tintStrength, 0, 100);
-            const int toggleTop = settingsBackgroundTintTrackRect_.bottom + Dips(28);
-            settingsBackgroundBlendToggleRect_ = {
-                editorLeft,
-                toggleTop,
-                editorLeft + editorColumnWidth,
-                toggleTop + Dips(38)
-            };
-            settingsBackgroundReadabilityToggleRect_ = {
-                editorRightColumn,
-                toggleTop,
-                editorRight,
-                toggleTop + Dips(38)
-            };
-        }
-        else
-        {
-            const int gradientControlTop = settingsBackgroundPresetButtonRect_.bottom + Dips(54);
-            const int gradientControlGap = Dips(12);
-            const int gradientControlWidth = std::max(Dips(90), (editorWidth - gradientControlGap * 2) / 3);
-            settingsGradientColor1ButtonRect_ = {
-                editorLeft,
-                gradientControlTop,
-                editorLeft + gradientControlWidth,
-                gradientControlTop + Dips(42)
-            };
-            settingsGradientColor2ButtonRect_ = {
-                settingsGradientColor1ButtonRect_.right + gradientControlGap,
-                gradientControlTop,
-                settingsGradientColor1ButtonRect_.right + gradientControlGap + gradientControlWidth,
-                gradientControlTop + Dips(42)
-            };
-            settingsGradientDirectionButtonRect_ = {
-                settingsGradientColor2ButtonRect_.right + gradientControlGap,
-                gradientControlTop,
-                editorRight,
-                gradientControlTop + Dips(42)
-            };
-            const int sliderTop = settingsGradientDirectionButtonRect_.bottom + Dips(58);
-            settingsGradientIntensityTrackRect_ = appearanceTrack(editorLeft, editorLeft + editorColumnWidth, sliderTop);
-            settingsGradientIntensityThumbRect_ = appearanceThumb(settingsGradientIntensityTrackRect_, appSettings_.appearance.gradientIntensity, 0, 100);
-            settingsBackgroundDarkenTrackRect_ = appearanceTrack(editorRightColumn, editorRight, sliderTop);
-            settingsBackgroundDarkenThumbRect_ = appearanceThumb(settingsBackgroundDarkenTrackRect_, appSettings_.appearance.darken, 0, 90);
-            settingsBackgroundTintTrackRect_ = appearanceTrack(editorLeft, editorLeft + editorColumnWidth, sliderTop + Dips(64));
-            settingsBackgroundTintThumbRect_ = appearanceThumb(settingsBackgroundTintTrackRect_, appSettings_.appearance.tintStrength, 0, 100);
-            const int toggleTop = settingsBackgroundTintTrackRect_.bottom + Dips(28);
-            settingsGradientBlendToggleRect_ = {
-                editorLeft,
-                toggleTop,
-                editorLeft + editorColumnWidth,
-                toggleTop + Dips(38)
-            };
-            settingsBackgroundReadabilityToggleRect_ = {
-                editorRightColumn,
-                toggleTop,
-                editorRight,
-                toggleTop + Dips(38)
-            };
-        }
-    }
-
-    const int backgroundWorkspaceBottom = std::max(
-        static_cast<int>(settingsAppearancePreviewRect_.bottom),
-        static_cast<int>(settingsAppearanceEditorRect_.bottom));
-    settingsAppearanceBackgroundSectionRect_.bottom = backgroundWorkspaceBottom + Dips(26);
-
-    settingsAppearanceInterfaceSectionRect_ = {
-        settingsControlLeft,
-        appearanceStart,
-        settingsControlRight,
-        appearanceStart + Dips(258)
-    };
-    const int surfaceCardGap = Dips(12);
-    const int surfaceCardTop = settingsAppearanceInterfaceSectionRect_.top + Dips(82);
-    const int surfaceCardWidth = std::max(
-        Dips(120),
-        (appearanceWidth - surfaceCardGap * 2) / static_cast<int>(settingsUiSurfaceStyleRects_.size()));
-    for (size_t index = 0; index < settingsUiSurfaceStyleRects_.size(); ++index)
-    {
-        const int cardLeft = settingsControlLeft + static_cast<int>(index) * (surfaceCardWidth + surfaceCardGap);
-        settingsUiSurfaceStyleRects_[index] = {
-            cardLeft,
-            surfaceCardTop,
-            index + 1 == settingsUiSurfaceStyleRects_.size() ? settingsControlRight : cardLeft + surfaceCardWidth,
-            surfaceCardTop + Dips(84)
-        };
-    }
-    settingsUiSurfaceOpacityTrackRect_ = appearanceTrack(
-        settingsControlLeft,
-        settingsControlRight,
-        settingsAppearanceInterfaceSectionRect_.top + Dips(218));
-    settingsUiSurfaceOpacityThumbRect_ = appearanceThumb(
-        settingsUiSurfaceOpacityTrackRect_,
-        appSettings_.appearance.uiSurfaceOpacity,
-        35,
-        100);
-
-    const int colorCardHeight = Dips(88);
-    const int colorCardTop =
-        settingsAppearanceInterfaceSectionRect_.bottom + appearanceSectionGap + Dips(76);
-    settingsAppearanceColorSectionRect_ = {
-        settingsControlLeft,
-        settingsAppearanceInterfaceSectionRect_.bottom + appearanceSectionGap,
-        settingsControlRight,
-        colorCardTop + colorCardHeight
-    };
-    settingsHighlightColorButtonRect_ = {
-        settingsControlLeft,
-        colorCardTop,
-        settingsControlRight,
-        colorCardTop + colorCardHeight
-    };
-    const int resetInterfaceColorsTop = settingsHighlightColorButtonRect_.bottom + Dips(12);
-    settingsUseThemeInterfaceColorsButtonRect_ = {
-        settingsControlLeft,
-        resetInterfaceColorsTop,
-        settingsControlLeft + Dips(178),
-        resetInterfaceColorsTop + Dips(36)
-    };
-    settingsAppearanceColorSectionRect_.bottom =
-        settingsUseThemeInterfaceColorsButtonRect_.bottom + Dips(24);
-
-    const bool compactMotionEffects = appearanceWidth < Dips(860);
-    const int motionEffectsHeight = Dips(compactMotionEffects ? 282 : 184);
-    settingsAppearanceMotionSectionRect_ = {
-        settingsControlLeft,
-        settingsAppearanceColorSectionRect_.bottom + appearanceSectionGap,
-        settingsControlRight,
-        settingsAppearanceColorSectionRect_.bottom + appearanceSectionGap + motionEffectsHeight
-    };
-    const int motionCardTop =
-        settingsAppearanceMotionSectionRect_.top + Dips(76);
-    const int motionCardHeight = Dips(88);
-    if (compactMotionEffects)
-    {
-        settingsBorderEdgeGlowToggleRect_ = {
-            settingsControlLeft,
-            motionCardTop,
-            settingsControlRight,
-            motionCardTop + motionCardHeight
-        };
-        settingsSmoothScrollingToggleRect_ = {
-            settingsControlLeft,
-            settingsBorderEdgeGlowToggleRect_.bottom + Dips(12),
-            settingsControlRight,
-            settingsBorderEdgeGlowToggleRect_.bottom + Dips(12) + motionCardHeight
-        };
-    }
-    else
-    {
-        const int motionCardGap = Dips(14);
-        const int motionCardWidth =
-            (appearanceWidth - motionCardGap) / 2;
-        settingsBorderEdgeGlowToggleRect_ = {
-            settingsControlLeft,
-            motionCardTop,
-            settingsControlLeft + motionCardWidth,
-            motionCardTop + motionCardHeight
-        };
-        settingsSmoothScrollingToggleRect_ = {
-            settingsBorderEdgeGlowToggleRect_.right + motionCardGap,
-            motionCardTop,
-            settingsControlRight,
-            motionCardTop + motionCardHeight
-        };
-    }
-
-    const int appearanceContentBottom =
-        appearanceTab_ == AppearanceTab::Themes
-            ? settingsAppearanceThemeSectionRect_.bottom
-            : appearanceTab_ == AppearanceTab::BackgroundStudio
-                ? settingsAppearanceBackgroundSectionRect_.bottom
-                : settingsAppearanceMotionSectionRect_.bottom;
-    const int resetButtonTop = settingsTop + Dips(22);
-    const int resetButtonHeight = Dips(36);
-    const int resetAppearanceWidth = Dips(170);
-    const int resetBackgroundWidth = Dips(168);
-    settingsResetAppearanceButtonRect_ = {
-        settingsControlRight - resetAppearanceWidth,
-        resetButtonTop,
-        settingsControlRight,
-        resetButtonTop + resetButtonHeight
-    };
-    if (appearanceTab_ == AppearanceTab::BackgroundStudio)
-    {
-        settingsResetBackgroundButtonRect_ = {
-            settingsResetAppearanceButtonRect_.left - Dips(8) - resetBackgroundWidth,
-            resetButtonTop,
-            settingsResetAppearanceButtonRect_.left - Dips(8),
-            resetButtonTop + resetButtonHeight
-        };
-    }
-    else
-    {
-        settingsResetBackgroundButtonRect_ = {};
-    }
-
-    if (appearanceTab_ != AppearanceTab::Themes)
-    {
-        settingsAppearanceThemeSectionRect_ = {};
-        settingsThemeButtonRect_ = {};
-        settingsThemePresetRects_.fill(RECT {});
-        settingsUseDefaultThemeButtonRect_ = {};
-        settingsClockFormatButtonRect_ = {};
-        settingsClockPreviewRect_ = {};
-    }
-    if (appearanceTab_ != AppearanceTab::BackgroundStudio)
-    {
-        settingsAppearanceBackgroundSectionRect_ = {};
-        settingsBackgroundTypeButtonRect_ = {};
-        settingsBackgroundModeRects_.fill(RECT {});
-        settingsBackgroundEnabledToggleRect_ = {};
-        settingsBackgroundChooseButtonRect_ = {};
-        settingsBackgroundRemoveButtonRect_ = {};
-        settingsAppearanceEditorRect_ = {};
-        settingsAppearancePreviewRect_ = {};
-        settingsAppearancePreviewCanvasRect_ = {};
-        settingsAppearancePreviewFitButtonRect_ = {};
-        settingsAppearancePreviewCenterButtonRect_ = {};
-        settingsAppearancePreviewResetButtonRect_ = {};
-        settingsAppearancePreviewRotateLeftButtonRect_ = {};
-        settingsAppearancePreviewRotateRightButtonRect_ = {};
-        settingsAppearanceImageZoomTrackRect_ = {};
-        settingsAppearanceImageZoomThumbRect_ = {};
-        settingsAppearanceImageRotationTrackRect_ = {};
-        settingsAppearanceImageRotationThumbRect_ = {};
-        settingsBackgroundPresetButtonRect_ = {};
-        settingsBackgroundOpacityTrackRect_ = {};
-        settingsBackgroundOpacityThumbRect_ = {};
-        settingsBackgroundBlurTrackRect_ = {};
-        settingsBackgroundBlurThumbRect_ = {};
-        settingsBackgroundDarkenTrackRect_ = {};
-        settingsBackgroundDarkenThumbRect_ = {};
-        settingsBackgroundTintTrackRect_ = {};
-        settingsBackgroundTintThumbRect_ = {};
-        settingsBackgroundBlendToggleRect_ = {};
-        settingsBackgroundReadabilityToggleRect_ = {};
-        settingsBackgroundScaleButtonRect_ = {};
-        settingsBackgroundPositionButtonRect_ = {};
-        settingsBackgroundVignetteButtonRect_ = {};
-        settingsGradientColor1ButtonRect_ = {};
-        settingsGradientColor2ButtonRect_ = {};
-        settingsGradientDirectionButtonRect_ = {};
-        settingsGradientIntensityTrackRect_ = {};
-        settingsGradientIntensityThumbRect_ = {};
-        settingsGradientBlendToggleRect_ = {};
-        settingsBackgroundOffsetXTrackRect_ = {};
-        settingsBackgroundOffsetXThumbRect_ = {};
-        settingsBackgroundOffsetYTrackRect_ = {};
-        settingsBackgroundOffsetYThumbRect_ = {};
-    }
-    if (appearanceTab_ != AppearanceTab::Interface)
-    {
-        settingsAppearanceInterfaceSectionRect_ = {};
-        settingsUiSurfaceStyleRects_.fill(RECT {});
-        settingsUiSurfaceOpacityTrackRect_ = {};
-        settingsUiSurfaceOpacityThumbRect_ = {};
-        settingsAppearanceColorSectionRect_ = {};
-        settingsHighlightColorButtonRect_ = {};
-        settingsUseThemeInterfaceColorsButtonRect_ = {};
-        settingsAppearanceMotionSectionRect_ = {};
-        settingsBorderEdgeGlowToggleRect_ = {};
-        settingsSmoothScrollingToggleRect_ = {};
-    }
-    settingsCheckUpdatesButtonRect_ = {
-        settingsControlLeft,
-        settingsTop + Dips(134),
-        settingsControlLeft + Dips(192),
-        settingsTop + Dips(178)
-    };
-    settingsDownloadUpdateButtonRect_ = {
-        0,
-        0,
-        0,
-        0
-    };
-    settingsGithubButtonRect_ = {
-        settingsControlLeft,
-        settingsTop + Dips(422),
-        settingsControlLeft + Dips(156),
-        settingsTop + Dips(466)
-    };
-    settingsReportIssueButtonRect_ = {
-        settingsGithubButtonRect_.right + Dips(12),
-        settingsGithubButtonRect_.top,
-        settingsGithubButtonRect_.right + Dips(170),
-        settingsGithubButtonRect_.bottom
     };
 
     const int animeLeft = contentRect_.left + contentMargin;
@@ -8818,8 +8184,11 @@ void ToolkitApp::RecalculateLayout()
         };
     }
     int desiredContentHeight = contentRect_.bottom - contentRect_.top;
-    if (currentPage_ == Page::Tool &&
-        (currentTool_ == ToolKind::MediaEditor || currentTool_ == ToolKind::Equalizer))
+    settingsItems_.clear();
+    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Equalizer)
+        desiredContentHeight = LayoutPreferences();
+    else if (currentPage_ == Page::Tool &&
+        (currentTool_ == ToolKind::MediaEditor || currentTool_ == ToolKind::Equalizer || currentTool_ == ToolKind::Security))
     {
         desiredContentHeight = contentRect_.bottom - contentRect_.top;
     }
@@ -8891,30 +8260,14 @@ void ToolkitApp::RecalculateLayout()
     }
     else if (currentPage_ == Page::Settings)
     {
-        desiredContentHeight = settingsSection_ == SettingsSection::Appearance
-            ? std::max(Dips(650), static_cast<int>(appearanceContentBottom + Dips(70) - contentTop))
-            : settingsSection_ == SettingsSection::Equalizer
-                ? Dips(850)
-            : settingsSection_ == SettingsSection::General
-                ? std::max(
-                    Dips(760),
-                    static_cast<int>(settingsBetaFeaturesToggleRect_.bottom + Dips(124) - contentTop))
-            : Dips(760);
+        desiredContentHeight = LayoutPreferences();
     }
     else
     {
         const auto& visibleTools = VisibleToolsForCurrentPage();
         if (!visibleTools.empty())
         {
-            const int columns = 3;
-            const int gap = Dips(18);
-            const int availableWidth = std::min(
-                Dips(kHomeContentMaxWidthDip),
-                std::max(1, static_cast<int>(contentRect_.right - contentRect_.left) - (contentMargin * 2)));
-            const int cardSize = std::max(Dips(160), (availableWidth - (gap * (columns - 1))) / columns);
-            const size_t rowCount = (visibleTools.size() + 2) / 3;
-            const int cardTopOffset = currentPage_ == Page::AllTools ? Dips(198) : Dips(124);
-            desiredContentHeight = cardTopOffset + static_cast<int>(rowCount) * (cardSize + gap) + Dips(46);
+            desiredContentHeight = ToolCardRect(visibleTools.size() - 1).bottom - contentTop + Dips(64);
         }
     }
 
@@ -8929,6 +8282,7 @@ void ToolkitApp::RecalculateLayout()
         return;
     }
 
+    SyncSettingsButtons();
     scrollBarTrackRect_ = {
         contentRect_.right - Dips(14),
         contentRect_.top + Dips(10),
@@ -8970,6 +8324,35 @@ void ToolkitApp::RecalculateLayout()
         animeImportChoicePanelRect_.right - Dips(24),
         animeImportChoiceAniListButtonRect_.bottom
     };
+    const int helpPanelWidth = std::min(
+        Dips(720),
+        std::max(Dips(500), static_cast<int>(clientRect_.right - clientRect_.left) - Dips(40)));
+    const int helpPanelHeight = std::min(
+        Dips(500),
+        std::max(Dips(440), static_cast<int>(clientRect_.bottom - clientRect_.top) - Dips(32)));
+    const int helpPanelLeft =
+        (clientRect_.right - clientRect_.left - helpPanelWidth) / 2;
+    const int helpPanelTop =
+        (clientRect_.bottom - clientRect_.top - helpPanelHeight) / 2;
+    toolHelpPanelRect_ = {
+        helpPanelLeft,
+        helpPanelTop,
+        helpPanelLeft + helpPanelWidth,
+        helpPanelTop + helpPanelHeight
+    };
+    toolHelpCloseButtonRect_ = {
+        toolHelpPanelRect_.right - Dips(58),
+        toolHelpPanelRect_.top + Dips(18),
+        toolHelpPanelRect_.right - Dips(20),
+        toolHelpPanelRect_.top + Dips(56)
+    };
+    toolHelpDoneButtonRect_ = {
+        toolHelpPanelRect_.right - Dips(132),
+        toolHelpPanelRect_.bottom - Dips(64),
+        toolHelpPanelRect_.right - Dips(24),
+        toolHelpPanelRect_.bottom - Dips(22)
+    };
+
 
     if (currentPage_ == Page::AllTools)
     {
@@ -9071,7 +8454,7 @@ void ToolkitApp::SetScrollOffset(int offset)
 void ToolkitApp::ScrollToOffset(int offset, bool animate)
 {
     const int clampedOffset = std::clamp(offset, 0, std::max(0, maxScrollOffsetY_));
-    const bool singleFrameScroll = !appSettings_.appearance.smoothScrollingEnabled;
+    const bool singleFrameScroll = !SmoothScrolling();
     const int currentVisualOffset = smoothScrollActive_
         ? smoothScrollVisualOffsetY_
         : scrollOffsetY_;
@@ -9334,8 +8717,19 @@ void ToolkitApp::PaintScrollBar(HDC hdc)
             : BlendColor(kBorder, kTextSecondary, 40));
 }
 
+void ToolkitApp::SaveToolGridScroll()
+{
+    const int offset = std::clamp(
+        smoothScrollActive_ ? smoothScrollVisualOffsetY_ : scrollOffsetY_,
+        0, std::max(0, maxScrollOffsetY_));
+    if (currentPage_ == Page::Favorites) favoritesScrollOffsetY_ = offset;
+    if (currentPage_ == Page::AllTools) allToolsScrollOffsetY_ = offset;
+}
+
 void ToolkitApp::SelectPage(Page page)
 {
+    CancelFavoriteDrag();
+    securityPage_.HideInput();
     if (currentPage_ == page)
     {
         return;
@@ -9347,14 +8741,14 @@ void ToolkitApp::SelectPage(Page page)
         SetAutoClickerRunning(false);
     }
 
-    if (currentPage_ == Page::AllTools)
-    {
-        allToolsScrollOffsetY_ = std::clamp(
-            smoothScrollActive_ ? smoothScrollVisualOffsetY_ : scrollOffsetY_,
-            0,
-            std::max(0, maxScrollOffsetY_));
-    }
+    SaveToolGridScroll();
 
+    equalizerSettingsOpen_ = false;
+    studioExpanded_=false;
+    studioHotSample_=-1;
+    settingsFocus_ = -1;
+    if (page == Page::Settings) ReadIntegrations();
+    toolHelpTool_ = ToolKind::None;
     currentPage_ = page;
     currentTool_ = ToolKind::None;
     hoverToolIndex_ = -1;
@@ -9376,8 +8770,10 @@ void ToolkitApp::SelectPage(Page page)
     awaitingAlternateOutputButton_ = false;
     CancelMacroHotkeyBinding();
     InstallInputHooks();
+    RegisterMacroHotkeys();
     StopSmoothScroll();
-    scrollOffsetY_ = page == Page::AllTools ? allToolsScrollOffsetY_ : 0;
+    scrollOffsetY_ = page == Page::AllTools ? allToolsScrollOffsetY_ :
+        page == Page::Favorites ? favoritesScrollOffsetY_ : 0;
     smoothScrollVisualOffsetY_ = scrollOffsetY_;
     smoothScrollTargetOffsetY_ = scrollOffsetY_;
     scrollBarDragging_ = false;
@@ -9398,17 +8794,20 @@ void ToolkitApp::SelectPage(Page page)
 
 void ToolkitApp::OpenTool(ToolKind tool)
 {
+    equalizerSettingsOpen_ = false;
+    settingsFocus_ = -1;
+    CancelFavoriteDrag();
+    if (tool == ToolKind::Security) securityPage_.Open();
+    else securityPage_.HideInput();
     if (!IsToolAvailable(tool))
     {
         return;
     }
 
-    if (currentPage_ == Page::AllTools)
+    if (currentPage_ != Page::Tool)
     {
-        allToolsScrollOffsetY_ = std::clamp(
-            smoothScrollActive_ ? smoothScrollVisualOffsetY_ : scrollOffsetY_,
-            0,
-            std::max(0, maxScrollOffsetY_));
+        SaveToolGridScroll();
+        toolReturnPage_ = currentPage_ == Page::Favorites ? Page::Favorites : Page::AllTools;
     }
 
     if (currentPage_ == Page::Tool &&
@@ -9419,6 +8818,7 @@ void ToolkitApp::OpenTool(ToolKind tool)
         SetAutoClickerRunning(false);
     }
 
+    toolHelpTool_ = ToolKind::None;
     currentPage_ = Page::Tool;
     currentTool_ = tool;
     hoverToolIndex_ = -1;
@@ -9436,6 +8836,7 @@ void ToolkitApp::OpenTool(ToolKind tool)
     awaitingAlternateOutputButton_ = false;
     CancelMacroHotkeyBinding();
     InstallInputHooks();
+    RegisterMacroHotkeys();
     StopSmoothScroll();
     scrollOffsetY_ = 0;
     smoothScrollVisualOffsetY_ = 0;
@@ -9573,7 +8974,8 @@ void ToolkitApp::Paint(HDC hdc, const RECT& paintRect)
         }
         else
         {
-            const int visualShiftY = smoothScrollActive_
+            const bool studio = currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance;
+            const int visualShiftY = smoothScrollActive_ && !studio
                 ? scrollOffsetY_ - smoothScrollVisualOffsetY_
                 : 0;
             if (visualShiftY != 0)
@@ -9609,6 +9011,10 @@ void ToolkitApp::Paint(HDC hdc, const RECT& paintRect)
     if (!liveResize_ && animeImportSourceChoiceOpen_)
     {
         PaintAnimeImportChoiceOverlay(backBufferDc_);
+    }
+    if (!liveResize_ && toolHelpTool_ != ToolKind::None)
+    {
+        PaintToolHelpOverlay(backBufferDc_);
     }
 
     RestoreDC(backBufferDc_, savedDc);
@@ -10063,6 +9469,18 @@ void ToolkitApp::PaintResizePlaceholder(HDC hdc)
 
 void ToolkitApp::PaintContent(HDC hdc)
 {
+    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
+    {
+        const int available = contentRect_.right - contentRect_.left - 2 * Dips(42);
+        const int inset = securityPage_.CurrentSection() == rex::security::Access ||
+            securityPage_.CurrentSection() == rex::security::PendingReview || securityPage_.IsCollection()
+            ? std::max(0, (available - Dips(1280)) / 2) : 0;
+        backButtonRect_.left = contentRect_.left + Dips(42) + inset;
+        backButtonRect_.right = backButtonRect_.left + Dips(144);
+        PaintBackButton(hdc, backButtonRect_);
+        securityPage_.Paint(hdc,contentRect_,backButtonRect_,dpi_,ComponentPalette(),headingFont_,navFont_,bodyFont_);
+        return;
+    }
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::AutoClicker)
     {
         PaintAutoClicker(hdc);
@@ -10128,15 +9546,9 @@ void ToolkitApp::PaintContent(HDC hdc)
         return;
     }
 
-    const int margin = Dips(42);
     const int contentTop = contentRect_.top - scrollOffsetY_;
-    const int availableWidth = std::max(
-        1,
-        static_cast<int>(contentRect_.right - contentRect_.left) - margin * 2);
-    const int homeWidth = std::min(availableWidth, Dips(kHomeContentMaxWidthDip));
-    const int homeLeft = contentRect_.left +
-        (static_cast<int>(contentRect_.right - contentRect_.left) - homeWidth) / 2;
-    const int homeRight = homeLeft + homeWidth;
+    const int homeLeft = toolGrid_.left;
+    const int homeRight = homeLeft + toolGrid_.Width();
     const auto& visibleTools = VisibleToolsForCurrentPage();
 
     RECT pageTitleRect {
@@ -10163,6 +9575,16 @@ void ToolkitApp::PaintContent(HDC hdc)
         pageTitleRect.bottom
     };
     DrawTextLine(hdc, countLabel.c_str(), countRect, bodyFont_, kTextSecondary, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    if (currentPage_ == Page::Favorites && count > 1 && homeRight - homeLeft >= Dips(580))
+    {
+        RECT hint = pageTitleRect;
+        hint.left += Dips(168);
+        hint.right = countRect.left - Dips(12);
+        DrawTextLine(hdc, favoriteDrag_.phase == rex::ui::FavoriteDrag::Phase::Dragging
+            ? L"Release to place   \u00b7   Esc to cancel" : L"Hold and drag to reorder",
+            hint, bodyFont_, kTextSecondary, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 
     int ruleTop = pageTitleRect.bottom + Dips(20);
     if (currentPage_ == Page::AllTools)
@@ -10260,7 +9682,7 @@ void ToolkitApp::PaintNavItem(HDC hdc, const RECT& bounds, const wchar_t* label,
             selected ? BlendColor(kAccentSoft, kAccent, 42) : kBorder);
     }
 
-    if (hovered && appSettings_.appearance.borderEdgeGlowEnabled)
+    if (hovered && EdgeLighting())
     {
         PaintNavItemEdgeGlow(hdc, bounds, navHoverPoint_);
     }
@@ -10309,7 +9731,7 @@ void ToolkitApp::PaintNavItem(HDC hdc, const RECT& bounds, const wchar_t* label,
 
 void ToolkitApp::PaintNavItemEdgeGlow(HDC hdc, const RECT& bounds, POINT cursorPoint)
 {
-    if (!appSettings_.appearance.borderEdgeGlowEnabled ||
+    if (!EdgeLighting() ||
         !IsPointInRect(bounds, cursorPoint))
     {
         return;
@@ -10331,6 +9753,8 @@ void ToolkitApp::PaintNavItemEdgeGlow(HDC hdc, const RECT& bounds, POINT cursorP
 
     auto paintGlowPass = [&](int radius, COLORREF color, BYTE centerAlpha)
     {
+        radius=MulDiv(radius,appSettings_.appearance.glowRadius,100);
+        centerAlpha=BYTE(MulDiv(centerAlpha,appSettings_.appearance.glowIntensity,100));
         Gdiplus::GraphicsPath glowPath;
         glowPath.AddEllipse(
             cursorPoint.x - radius,
@@ -10498,11 +9922,12 @@ void ToolkitApp::PaintAutoClicker(HDC hdc)
     const ToolDefinition* tool = FindTool(ToolKind::AutoClicker);
 
     PaintBackButton(hdc, backButtonRect_);
+    PaintToolInfoButton(hdc, toolInfoButtonRect_);
 
     RECT titleRect {
         backButtonRect_.right + Dips(20),
         contentTop + Dips(kToolHeaderTopDip - 2),
-        contentRect_.right - margin,
+        toolInfoButtonRect_.left - Dips(16),
         contentTop + Dips(kToolHeaderTopDip + 30)
     };
     DrawTextLine(
@@ -10719,6 +10144,293 @@ void ToolkitApp::PaintAutoClicker(HDC hdc)
     DrawTextLine(hdc, hint.c_str(), hintRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
+void ToolkitApp::PaintToolInfoButton(HDC hdc, const RECT& bounds)
+{
+    PaintButton(hdc, bounds, L"", false);
+
+    RECT iconRect {
+        bounds.left + Dips(10),
+        bounds.top + Dips(10),
+        bounds.right - Dips(10),
+        bounds.bottom - Dips(10)
+    };
+    if (infoIconTinted_)
+    {
+        PaintBitmap(hdc, infoIconTinted_.get(), iconRect);
+    }
+    else
+    {
+        DrawTextLine(hdc, L"i", iconRect, navFont_, kTextPrimary, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+}
+
+void ToolkitApp::PaintToolHelpOverlay(HDC hdc)
+{
+    if (toolHelpTool_ != ToolKind::AutoClicker)
+    {
+        return;
+    }
+
+    Gdiplus::Graphics graphics(hdc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::SolidBrush overlayBrush(
+        Gdiplus::Color(IsLightUiPalette() ? 112 : 178, 4, 7, 12));
+    graphics.FillRectangle(
+        &overlayBrush,
+        static_cast<INT>(clientRect_.left),
+        static_cast<INT>(clientRect_.top),
+        static_cast<INT>(clientRect_.right - clientRect_.left),
+        static_cast<INT>(clientRect_.bottom - clientRect_.top));
+
+    // Help content stays opaque even when the app uses translucent panel styles.
+    // This keeps the underlying tool from competing with instructional text.
+    FillOpaqueRoundRect(hdc, toolHelpPanelRect_, Dips(18), kPanelBackground);
+    StrokeRoundRect(
+        hdc,
+        toolHelpPanelRect_,
+        Dips(18),
+        BlendColor(kBorder, kAccent, 34));
+
+    PaintButton(hdc, toolHelpCloseButtonRect_, L"", false);
+    PaintXIcon(
+        hdc,
+        ShrinkRect(toolHelpCloseButtonRect_, Dips(11), Dips(11)),
+        kTextSecondary);
+
+    RECT iconBadge {
+        toolHelpPanelRect_.left + Dips(24),
+        toolHelpPanelRect_.top + Dips(20),
+        toolHelpPanelRect_.left + Dips(68),
+        toolHelpPanelRect_.top + Dips(64)
+    };
+    FillUiSurfaceRoundRect(
+        hdc,
+        iconBadge,
+        Dips(12),
+        kAccentSoft,
+        UiSurfaceRole::Control);
+    StrokeRoundRect(hdc, iconBadge, Dips(12), kAccent);
+    RECT headerIcon = ShrinkRect(iconBadge, Dips(10), Dips(10));
+    if (infoIconTinted_)
+    {
+        PaintBitmap(hdc, infoIconTinted_.get(), headerIcon);
+    }
+
+    RECT titleRect {
+        iconBadge.right + Dips(14),
+        toolHelpPanelRect_.top + Dips(18),
+        toolHelpCloseButtonRect_.left - Dips(14),
+        toolHelpPanelRect_.top + Dips(49)
+    };
+    DrawTextLine(
+        hdc,
+        L"How to use Auto Clicker",
+        titleRect,
+        headingFont_,
+        kTextPrimary,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    RECT subtitleRect {
+        titleRect.left,
+        titleRect.bottom,
+        titleRect.right,
+        toolHelpPanelRect_.top + Dips(74)
+    };
+    DrawTextLine(
+        hdc,
+        L"Set your inputs once, then use them while another app is focused.",
+        subtitleRect,
+        bodyFont_,
+        kTextSecondary,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    RECT divider {
+        toolHelpPanelRect_.left + Dips(24),
+        toolHelpPanelRect_.top + Dips(88),
+        toolHelpPanelRect_.right - Dips(24),
+        toolHelpPanelRect_.top + Dips(89)
+    };
+    FillSolidRect(hdc, divider, kBorder);
+
+    RECT setupHeading {
+        divider.left,
+        divider.bottom + Dips(10),
+        divider.right,
+        divider.bottom + Dips(36)
+    };
+    DrawTextLine(hdc, L"Set up", setupHeading, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    struct HelpStep
+    {
+        const wchar_t* title;
+        const wchar_t* description;
+        int height;
+    };
+    const HelpStep steps[] {
+        { L"Set the speed", L"Choose how many output presses or clicks are sent each second.", 54 },
+        { L"Bind an activation input", L"Select Activation key, then press a keyboard key or mouse button, including a side button.", 54 },
+        { L"Choose the output", L"Select Output, then press the key or mouse button to repeat. Enable Alternate outputs to use two binds.", 76 }
+    };
+
+    int stepTop = setupHeading.bottom + Dips(6);
+    for (size_t index = 0; index < std::size(steps); ++index)
+    {
+        const HelpStep& step = steps[index];
+        RECT stepRect {
+            divider.left,
+            stepTop,
+            divider.right,
+            stepTop + Dips(step.height)
+        };
+        FillUiSurfaceRoundRect(
+            hdc,
+            stepRect,
+            Dips(10),
+            kInputBackground,
+            UiSurfaceRole::Control);
+        StrokeRoundRect(hdc, stepRect, Dips(10), kBorder);
+
+        RECT numberRect {
+            stepRect.left + Dips(12),
+            stepRect.top + Dips(10),
+            stepRect.left + Dips(42),
+            stepRect.top + Dips(40)
+        };
+        FillRoundRect(hdc, numberRect, Dips(15), kAccentSoft);
+        StrokeRoundRect(hdc, numberRect, Dips(15), kAccent);
+        const std::wstring number = std::to_wstring(index + 1);
+        DrawTextLine(hdc, number.c_str(), numberRect, navFont_, kTextPrimary, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        RECT stepTitle {
+            numberRect.right + Dips(12),
+            stepRect.top + Dips(5),
+            stepRect.right - Dips(14),
+            stepRect.top + Dips(25)
+        };
+        DrawTextLine(hdc, step.title, stepTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        RECT stepDescription {
+            stepTitle.left,
+            stepTitle.bottom,
+            stepTitle.right,
+            stepRect.bottom - Dips(6)
+        };
+        DrawTextLine(hdc, step.description, stepDescription, bodyFont_, kTextSecondary, DT_LEFT | DT_WORDBREAK);
+        stepTop = stepRect.bottom + Dips(4);
+    }
+
+    RECT modeHeading {
+        divider.left,
+        stepTop + Dips(2),
+        divider.right,
+        stepTop + Dips(28)
+    };
+    DrawTextLine(hdc, L"Choose how it runs", modeHeading, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    const int modeGap = Dips(12);
+    const int modeWidth = (divider.right - divider.left - modeGap) / 2;
+    RECT holdModeRect {
+        divider.left,
+        modeHeading.bottom + Dips(4),
+        divider.left + modeWidth,
+        modeHeading.bottom + Dips(62)
+    };
+    RECT toggleModeRect {
+        holdModeRect.right + modeGap,
+        holdModeRect.top,
+        divider.right,
+        holdModeRect.bottom
+    };
+    for (const RECT& modeRect : { holdModeRect, toggleModeRect })
+    {
+        FillUiSurfaceRoundRect(
+            hdc,
+            modeRect,
+            Dips(10),
+            kInputBackground,
+            UiSurfaceRole::Control);
+        StrokeRoundRect(hdc, modeRect, Dips(10), kBorder);
+    }
+
+    RECT holdTitle {
+        holdModeRect.left + Dips(14),
+        holdModeRect.top + Dips(7),
+        holdModeRect.right - Dips(14),
+        holdModeRect.top + Dips(29)
+    };
+    DrawTextLine(hdc, L"Hold mode", holdTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    RECT holdBody { holdTitle.left, holdTitle.bottom, holdTitle.right, holdModeRect.bottom - Dips(6) };
+    DrawTextLine(hdc, L"Hold activation to run; release it to stop.", holdBody, bodyFont_, kTextSecondary, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+    RECT toggleTitle {
+        toggleModeRect.left + Dips(14),
+        toggleModeRect.top + Dips(7),
+        toggleModeRect.right - Dips(14),
+        toggleModeRect.top + Dips(29)
+    };
+    DrawTextLine(hdc, L"Toggle mode", toggleTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    RECT toggleBody { toggleTitle.left, toggleTitle.bottom, toggleTitle.right, toggleModeRect.bottom - Dips(6) };
+    DrawTextLine(hdc, L"Press once to start and again to stop.", toggleBody, bodyFont_, kTextSecondary, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+    RECT footerNote {
+        divider.left,
+        toolHelpDoneButtonRect_.top - Dips(4),
+        toolHelpDoneButtonRect_.left - Dips(18),
+        toolHelpDoneButtonRect_.bottom + Dips(4)
+    };
+    DrawTextLine(
+        hdc,
+        L"Use Hold to test to verify the output. Auto Clicker only listens while this tool page is open.",
+        footerNote,
+        bodyFont_,
+        kTextSecondary,
+        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    PaintButton(hdc, toolHelpDoneButtonRect_, L"Got it", true);
+}
+
+void ToolkitApp::OpenToolHelp(ToolKind tool)
+{
+    if (tool != ToolKind::AutoClicker)
+    {
+        return;
+    }
+
+    CloseDropdown();
+    toolHelpTool_ = tool;
+    awaitingActivationKey_ = false;
+    awaitingOutputButton_ = false;
+    awaitingAlternateOutputButton_ = false;
+    autoClickerActivationHeld_ = false;
+    testButtonHeld_ = false;
+    speedSliderDragging_ = false;
+    if (GetCapture() == hwnd_)
+    {
+        ReleaseCapture();
+    }
+    SetAutoClickerRunning(false);
+    InstallInputHooks();
+    hasHoveredButton_ = false;
+    hasPressedButton_ = false;
+    SetFocus(hwnd_);
+    RecalculateLayout();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void ToolkitApp::CloseToolHelp()
+{
+    if (toolHelpTool_ == ToolKind::None)
+    {
+        return;
+    }
+
+    toolHelpTool_ = ToolKind::None;
+    hasHoveredButton_ = false;
+    hasPressedButton_ = false;
+    InstallInputHooks();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+
 void ToolkitApp::PaintButton(HDC hdc, const RECT& bounds, const wchar_t* label, bool primary, bool active, bool enabled)
 {
     rex::ui::ControlState state;
@@ -10789,7 +10501,13 @@ void ToolkitApp::PaintToggleSwitch(
     bool pressed)
 {
     rex::ui::SwitchAnimationState& animation = toggleSwitchAnimations_[animationKey];
-    if (rex::ui::SetSwitchTarget(animation, enabled, bounds))
+    if (!systemMotion_ || appSettings_.appearance.reducedMotion)
+    {
+        animation.animating=false;
+        animation.initialized=false;
+        animation.position=float(enabled);
+    }
+    else if (rex::ui::SetSwitchTarget(animation, enabled, bounds))
     {
         SetTimer(hwnd_, kToggleSwitchTimerId, kToggleSwitchFrameMs, nullptr);
     }
@@ -10897,7 +10615,10 @@ void ToolkitApp::PaintXIcon(HDC hdc, const RECT& bounds, COLORREF color)
 void ToolkitApp::PaintBackButton(HDC hdc, const RECT& bounds)
 {
     PaintButton(hdc, bounds, L"", false);
-    const int groupWidth = Dips(104);
+    const bool nested = equalizerSettingsOpen_ || (currentTool_ == ToolKind::Security && !securityPage_.AtOverview());
+    const wchar_t* label = nested ? L"Back" :
+        toolReturnPage_ == Page::Favorites ? L"Favorites" : L"All Tools";
+    const int groupWidth = Dips(nested ? 72 : 104);
     const int groupLeft = bounds.left + ((bounds.right - bounds.left) - groupWidth) / 2;
     RECT chevronRect {
         groupLeft,
@@ -10913,7 +10634,7 @@ void ToolkitApp::PaintBackButton(HDC hdc, const RECT& bounds)
         groupLeft + groupWidth,
         bounds.bottom
     };
-    DrawTextLine(hdc, L"All Tools", textRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    DrawTextLine(hdc, label, textRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
 void ToolkitApp::PaintDropdownButton(HDC hdc, const RECT& bounds, const wchar_t* label, bool enabled, bool down)
@@ -12125,6 +11846,8 @@ void ToolkitApp::PaintMediaEditor(HDC hdc)
 
 void ToolkitApp::PaintEqualizer(HDC hdc)
 {
+    LayoutPreferences(hdc);
+    if (equalizerSettingsOpen_) return;
     const int margin = Dips(42);
     const int contentTop = contentRect_.top;
     const ToolDefinition* tool = FindTool(ToolKind::Equalizer);
@@ -16410,73 +16133,68 @@ void ToolkitApp::PaintReminders(HDC hdc)
 
 void ToolkitApp::PaintReminderBanner(HDC hdc)
 {
-    if (!reminderAlert_.hasValue || !HasArea(reminderBannerRect_))
-    {
-        return;
-    }
+    if (!reminderAlert_.hasValue || !HasArea(reminderBannerRect_)) return;
 
-    COLORREF background = kAccentSoft;
-    COLORREF border = kAccent;
-    if (reminderAlert_.severity == ReminderAlertSeverity::Overdue)
+    // Semantic colors are independent of the user's accent and have light/dark variants.
+    const bool light = IsLightUiPalette();
+    COLORREF color = light ? RGB(26, 91, 169) : RGB(122, 185, 255);
+    const wchar_t* status = L"DUE SOON";
+    if (reminderAlert_.severity == ReminderAlertSeverity::DueNow)
     {
-        background = RGB(112, 55, 50);
-        border = RGB(196, 92, 82);
+        color = light ? RGB(133, 79, 0) : RGB(255, 200, 92);
+        status = L"DUE NOW";
     }
-    else if (reminderAlert_.severity == ReminderAlertSeverity::DueNow)
+    else if (reminderAlert_.severity == ReminderAlertSeverity::Overdue)
     {
-        background = kAccent;
-        border = kAccent;
+        color = light ? RGB(174, 42, 49) : RGB(255, 142, 148);
+        status = L"OVERDUE";
     }
-    else if (reminderAlert_.severity == ReminderAlertSeverity::DueSoon)
-    {
-        background = kAccentSoft;
-        border = kAccent;
-    }
-
+    const COLORREF background = BlendColor(kPanelBackground, color, light ? 9 : 14);
     FillSolidRect(hdc, reminderBannerRect_, background);
-    RECT divider {
-        reminderBannerRect_.left,
-        reminderBannerRect_.bottom - Dips(1),
-        reminderBannerRect_.right,
-        reminderBannerRect_.bottom
-    };
-    FillSolidRect(hdc, divider, border);
+    RECT accent { reminderBannerRect_.left, reminderBannerRect_.top, reminderBannerRect_.left + Dips(4), reminderBannerRect_.bottom };
+    FillSolidRect(hdc, accent, color);
+    RECT divider { reminderBannerRect_.left, reminderBannerRect_.bottom - Dips(1), reminderBannerRect_.right, reminderBannerRect_.bottom };
+    FillSolidRect(hdc, divider, BlendColor(background, color, 30));
 
-    RECT iconRect {
-        reminderBannerRect_.left + Dips(42),
-        reminderBannerRect_.top + Dips(11),
-        reminderBannerRect_.left + Dips(74),
-        reminderBannerRect_.bottom - Dips(11)
-    };
-    if (remindersIconTinted_)
+    const int iconTop = reminderBannerRect_.top + (reminderBannerRect_.bottom - reminderBannerRect_.top - Dips(32)) / 2;
+    RECT iconRect { reminderBannerRect_.left + Dips(42), iconTop, reminderBannerRect_.left + Dips(74), iconTop + Dips(32) };
+    if (remindersIconTinted_) PaintBitmap(hdc, remindersIconTinted_.get(), iconRect);
+    else PaintReminderIcon(hdc, iconRect);
+
+    RECT statusRect { iconRect.right + Dips(14), reminderBannerRect_.top + Dips(8), iconRect.right + Dips(108), reminderBannerRect_.top + Dips(32) };
+    DrawTextLine(hdc, status, statusRect, bodyFont_, color, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    RECT titleRect { statusRect.right + Dips(8), statusRect.top, reminderBannerCompleteButtonRect_.left - Dips(24), statusRect.bottom };
+    DrawTextLine(hdc, reminderAlert_.title.c_str(), titleRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    std::wstring detail = reminderAlert_.subtext;
+    const int index = FindReminderIndexById(reminderAlert_.reminderId);
+    const bool recurring = index >= 0 && reminderList_.reminders[static_cast<size_t>(index)].repeat.type != ReminderRepeatType::None;
+    if (recurring) detail += L"  |  Complete advances to the next occurrence";
+    const auto now = ReminderService::Now();
+    const auto count = std::count_if(reminderList_.reminders.begin(), reminderList_.reminders.end(), [&](const Reminder& reminder) { return ReminderScheduler::ShouldShowBanner(reminder, now); });
+    if (count > 1) detail += L"  |  " + std::to_wstring(count - 1) + L" more waiting";
+    RECT detailRect { statusRect.left, statusRect.bottom, titleRect.right, reminderBannerRect_.top + Dips(54) };
+    DrawTextLine(hdc, detail.c_str(), detailRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    PaintButton(hdc, reminderBannerCompleteButtonRect_, L"Complete", true);
+    PaintButton(hdc, reminderBannerSnoozeButtonRect_, L"Snooze", false);
+
+    const bool viewHovered = hasHoveredButton_ && EqualRect(&reminderBannerViewButtonRect_, &hoveredButtonRect_);
+    const bool viewPressed = hasPressedButton_ && EqualRect(&reminderBannerViewButtonRect_, &pressedButtonRect_);
+    if (viewHovered || viewPressed)
     {
-        PaintBitmap(hdc, remindersIconTinted_.get(), iconRect);
+        FillRoundRect(
+            hdc,
+            reminderBannerViewButtonRect_,
+            Dips(10),
+            BlendColor(background, kTextPrimary, viewPressed ? 16 : 9));
     }
-    else
+    RECT viewTextRect = reminderBannerViewButtonRect_;
+    if (viewPressed)
     {
-        PaintReminderIcon(hdc, iconRect);
+        OffsetRect(&viewTextRect, 0, Dips(1));
     }
-
-    RECT messageRect {
-        iconRect.right + Dips(14),
-        reminderBannerRect_.top + Dips(7),
-        reminderBannerCloseButtonRect_.left - Dips(14),
-        reminderBannerRect_.top + Dips(28)
-    };
-    DrawTextLine(hdc, reminderAlert_.message.c_str(), messageRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    RECT subtextRect = messageRect;
-    subtextRect.top = messageRect.bottom;
-    subtextRect.bottom = reminderBannerRect_.bottom - Dips(7);
-    DrawTextLine(hdc, reminderAlert_.subtext.c_str(), subtextRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    const bool closePressed = hasPressedButton_ && EqualRect(&reminderBannerCloseButtonRect_, &pressedButtonRect_);
-    RECT closeIconRect = ShrinkRect(reminderBannerCloseButtonRect_, Dips(6), Dips(6));
-    if (closePressed)
-    {
-        OffsetRect(&closeIconRect, 0, Dips(1));
-    }
-    PaintXIcon(hdc, closeIconRect, RGB(255, 255, 255));
+    DrawTextLine(hdc, L"View", viewTextRect, navFont_, kTextPrimary, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 }
 
 void ToolkitApp::PaintUpdateBanner(HDC hdc)
@@ -16520,10 +16238,8 @@ void ToolkitApp::PaintUpdateBanner(HDC hdc)
         title += L": version ";
         title += updateResult_.latestVersion;
     }
-    if (updateInstalling_)
-    {
-        title = L"Updating Rex's Toolkit...";
-    }
+    if (updateReady_) title = L"Update ready to install";
+    else if (pendingUpdate_) title = pendingUpdate_->progress.verifying ? L"Preparing update" : L"Downloading update";
 
     RECT messageRect {
         iconRect.right + Dips(14),
@@ -16533,14 +16249,10 @@ void ToolkitApp::PaintUpdateBanner(HDC hdc)
     };
     DrawTextLine(hdc, title.c_str(), messageRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-    std::wstring subtext = L"Download and install the latest release now.";
+    std::wstring subtext = L"Download the update, then choose when to restart.";
     if (!updateInstallStatus_.empty())
     {
         subtext = updateInstallStatus_;
-    }
-    else if (!updateResult_.releaseNotes.empty())
-    {
-        subtext = updateResult_.releaseNotes.front();
     }
 
     RECT subtextRect = messageRect;
@@ -16548,13 +16260,14 @@ void ToolkitApp::PaintUpdateBanner(HDC hdc)
     subtextRect.bottom = reminderBannerRect_.bottom - Dips(7);
     DrawTextLine(hdc, subtext.c_str(), subtextRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-    PaintButton(
-        hdc,
-        updateBannerUpdateButtonRect_,
-        updateInstalling_ ? L"Updating..." : L"Update Now",
-        true,
-        updateInstalling_,
-        !updateInstalling_);
+    if (pendingUpdate_ && !updateReady_ && updateProgress_ > 0)
+    {
+        RECT bar{messageRect.left, reminderBannerRect_.bottom - Dips(5), messageRect.right,
+            reminderBannerRect_.bottom - Dips(2)};
+        PaintProgressBar(hdc, bar, updateProgress_);
+    }
+    PaintButton(hdc, updateBannerUpdateButtonRect_, UpdateButtonLabel(), !pendingUpdate_ || updateReady_, false,
+        !pendingUpdate_ || (!pendingUpdate_->progress.Cancelled() && (!updateReady_ || !UpdateRestartBlocker())));
 
     const bool closeHovered = hasHoveredButton_ && EqualRect(&updateBannerCloseButtonRect_, &hoveredButtonRect_);
     const bool closePressed = hasPressedButton_ && EqualRect(&updateBannerCloseButtonRect_, &pressedButtonRect_);
@@ -17594,7 +17307,7 @@ void ToolkitApp::PaintMacroRecorder(HDC hdc)
         panelTitle(
             macroRecordPanelRect_,
             L"Capture session",
-            L"Set the hotkeys once, then arm or start recording when ready.");
+            L"Keep Macro Recorder or its control strip open to use hotkeys.");
 
         const wchar_t* captureState = macroRecorderService_.IsRecording()
             ? L"Recording"
@@ -17732,7 +17445,7 @@ void ToolkitApp::PaintMacroRecorder(HDC hdc)
         };
         DrawTextLine(
             hdc,
-            L"Driver-enhanced is recommended for lower-level, more accurate recording and playback.",
+            L"Standard uses Windows input. Driver-enhanced uses the optional Interception driver.",
             backendCopy,
             bodyFont_,
             kTextSecondary,
@@ -17746,7 +17459,7 @@ void ToolkitApp::PaintMacroRecorder(HDC hdc)
         };
         DrawTextLine(
             hdc,
-            L"First use: Windows will request administrator approval to install the Interception driver. Restart Windows once after installation.",
+            L"Input drivers can conflict with anti-cheat software. Switching to Standard leaves installed drivers in place.",
             setupCopy,
             bodyFont_,
             RGB(240, 190, 110),
@@ -18305,1558 +18018,11 @@ void ToolkitApp::PaintMacroOverlay(HWND hwnd, HDC hdc)
     paintControlLabel(macroOverlayCloseButtonRect_, L"Close");
 }
 
+#include "ToolkitSettings.inl"
+
 void ToolkitApp::PaintSettings(HDC hdc)
 {
-    const int margin = Dips(42);
-    const int contentTop = contentRect_.top - scrollOffsetY_;
-
-    RECT titleRect {
-        contentRect_.left + margin,
-        contentTop + Dips(40),
-        contentRect_.right - margin,
-        contentTop + Dips(80)
-    };
-    DrawTextLine(hdc, L"Settings", titleRect, headingFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-
-    RECT subtitleRect = titleRect;
-    subtitleRect.top = titleRect.bottom + Dips(2);
-    subtitleRect.bottom = subtitleRect.top + Dips(28);
-    DrawTextLine(
-        hdc,
-        L"Customize startup, downloads, Windows integration, appearance, updates, and app information.",
-        subtitleRect,
-        bodyFont_,
-        kTextSecondary,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    const int appearancePanelContentBottom = appearanceTab_ == AppearanceTab::Themes
-        ? settingsAppearanceThemeSectionRect_.bottom
-        : appearanceTab_ == AppearanceTab::BackgroundStudio
-            ? settingsAppearanceBackgroundSectionRect_.bottom
-            : settingsAppearanceMotionSectionRect_.bottom;
-    const int settingsPanelBottom = settingsSection_ == SettingsSection::Appearance
-        ? appearancePanelContentBottom + Dips(28)
-        : settingsSection_ == SettingsSection::Equalizer
-            ? contentTop + Dips(800)
-        : settingsSection_ == SettingsSection::General
-            ? settingsBetaFeaturesToggleRect_.bottom + Dips(76)
-            : contentTop + Dips(660);
-    const int settingsRailBottom = settingsSection_ == SettingsSection::General
-        ? settingsPanelBottom
-        : std::min(settingsPanelBottom, contentTop + Dips(660));
-    RECT railPanel {
-        contentRect_.left + margin,
-        contentTop + Dips(132),
-        contentRect_.left + margin + Dips(220),
-        settingsRailBottom
-    };
-    FillRoundRect(hdc, railPanel, Dips(16), kPanelBackground);
-    StrokeRoundRect(hdc, railPanel, Dips(16), kBorder);
-
-    PaintSettingsSectionTab(hdc, settingsGeneralTabRect_, L"General", SettingsSection::General);
-    PaintSettingsSectionTab(hdc, settingsEqualizerTabRect_, L"Equalizer", SettingsSection::Equalizer);
-    PaintSettingsSectionTab(hdc, settingsAppearanceTabRect_, L"Appearance", SettingsSection::Appearance);
-    PaintSettingsSectionTab(hdc, settingsUpdatesTabRect_, L"Updates", SettingsSection::Updates);
-    PaintSettingsSectionTab(hdc, settingsAboutTabRect_, L"About", SettingsSection::About);
-
-    RECT panel {
-        railPanel.right + Dips(18),
-        railPanel.top,
-        contentRect_.right - margin,
-        settingsPanelBottom
-    };
-    FillRoundRect(hdc, panel, Dips(16), kPanelBackground);
-    StrokeRoundRect(hdc, panel, Dips(16), kBorder);
-
-    auto drawSectionTitle = [&](const wchar_t* title, const wchar_t* subtitle)
-    {
-        RECT sectionTitle {
-            panel.left + Dips(28),
-            panel.top + Dips(24),
-            panel.right - Dips(28),
-            panel.top + Dips(56)
-        };
-        DrawTextLine(hdc, title, sectionTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        RECT sectionSubtitle = sectionTitle;
-        sectionSubtitle.top = sectionTitle.bottom + Dips(2);
-        sectionSubtitle.bottom = sectionSubtitle.top + Dips(26);
-        DrawTextLine(hdc, subtitle, sectionSubtitle, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    };
-
-    auto drawLabel = [&](const wchar_t* label, const RECT& control)
-    {
-        RECT labelRect {
-            control.left,
-            control.top - Dips(28),
-            control.right,
-            control.top - Dips(6)
-        };
-        DrawTextLine(hdc, label, labelRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    };
-
-    if (settingsSection_ == SettingsSection::General)
-    {
-        drawSectionTitle(L"General", L"Choose downloads, startup behavior, Windows integration, and beta tools.");
-        drawLabel(L"Default output folder", settingsDefaultFolderRect_);
-        FillRoundRect(hdc, settingsDefaultFolderRect_, Dips(10), kInputBackground);
-        StrokeRoundRect(hdc, settingsDefaultFolderRect_, Dips(10), kBorder);
-        RECT folderText = ShrinkRect(settingsDefaultFolderRect_, Dips(12), 0);
-        DrawTextLine(
-            hdc,
-            appSettings_.defaultOutputFolder.empty() ? L"Choose a folder" : appSettings_.defaultOutputFolder.wstring().c_str(),
-            folderText,
-            bodyFont_,
-            kTextPrimary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        PaintButton(hdc, settingsBrowseDefaultFolderButtonRect_, L"Browse", false);
-
-        drawLabel(L"Default start page", settingsStartPageButtonRect_);
-        PaintDropdownButton(hdc, settingsStartPageButtonRect_, StartPageLabel().c_str(), true);
-
-        drawLabel(L"Close button behavior", settingsMinimizeToTrayToggleRect_);
-        PaintCheckbox(
-            hdc,
-            settingsMinimizeToTrayToggleRect_,
-            appSettings_.minimizeToTrayOnClose,
-            L"Minimize to tray when closed");
-        RECT trayDescription {
-            settingsMinimizeToTrayToggleRect_.left + Dips(30),
-            settingsMinimizeToTrayToggleRect_.bottom + Dips(2),
-            panel.right - Dips(28),
-            settingsMinimizeToTrayToggleRect_.bottom + Dips(30)
-        };
-        DrawTextLine(
-            hdc,
-            L"Rex's Toolkit stays open in the system tray so reminders and notifications can still run.",
-            trayDescription,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-        drawLabel(L"PC startup", settingsStartWithWindowsToggleRect_);
-        PaintCheckbox(
-            hdc,
-            settingsStartWithWindowsToggleRect_,
-            appSettings_.startWithWindowsToTray,
-            L"Start with Windows in the tray");
-        RECT startupDescription {
-            settingsStartWithWindowsToggleRect_.left + Dips(30),
-            settingsStartWithWindowsToggleRect_.bottom + Dips(2),
-            panel.right - Dips(28),
-            settingsStartWithWindowsToggleRect_.bottom + Dips(46)
-        };
-        DrawTextLine(
-            hdc,
-            L"Opens quietly after sign-in so reminders keep working while your PC is on.",
-            startupDescription,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-
-        drawLabel(L"File Explorer", settingsExplorerContextToggleRect_);
-        PaintCheckbox(
-            hdc,
-            settingsExplorerContextToggleRect_,
-            appSettings_.mediaEditorExplorerIntegration,
-            L"Add 'Edit in Rex's Toolkit' to file menus");
-        RECT explorerDescription {
-            settingsExplorerContextToggleRect_.left + Dips(30),
-            settingsExplorerContextToggleRect_.bottom + Dips(2),
-            panel.right - Dips(28),
-            settingsExplorerContextToggleRect_.bottom + Dips(48)
-        };
-        DrawTextLine(
-            hdc,
-            L"Adds the editor command to supported video and image file menus. On Windows 11, it may appear under Show more options.",
-            explorerDescription,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-
-        drawLabel(L"Beta features", settingsBetaFeaturesToggleRect_);
-        PaintCheckbox(
-            hdc,
-            settingsBetaFeaturesToggleRect_,
-            appSettings_.betaFeaturesEnabled,
-            L"Enable beta features");
-        RECT betaDescription {
-            settingsBetaFeaturesToggleRect_.left + Dips(30),
-            settingsBetaFeaturesToggleRect_.bottom + Dips(2),
-            panel.right - Dips(28),
-            settingsBetaFeaturesToggleRect_.bottom + Dips(48)
-        };
-        DrawTextLine(
-            hdc,
-            L"Shows experimental tools such as (Beta) Smart File Transfer. Beta tools may change while they are being tested.",
-            betaDescription,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        return;
-    }
-
-    if (settingsSection_ == SettingsSection::Equalizer)
-    {
-        const int settingsControlLeft = panel.left + Dips(28);
-        const int settingsControlRight = panel.right - Dips(28);
-        const int settingsTop = panel.top;
-        drawSectionTitle(
-            L"Equalizer",
-            L"Control startup, per-output profiles, clipping protection, and backend setup.");
-
-        auto paintEqualizerOptionCard = [&](const RECT& control)
-        {
-            RECT card {
-                control.left - Dips(14),
-                control.top - Dips(10),
-                control.right + Dips(14),
-                control.bottom + Dips(50)
-            };
-            FillRoundRect(hdc, card, Dips(10), kInputBackground);
-            StrokeRoundRect(hdc, card, Dips(10), kBorder);
-        };
-
-        auto drawEqualizerDescription = [&](const RECT& control, const wchar_t* label)
-        {
-            RECT description {
-                control.left + Dips(30),
-                control.bottom,
-                control.right,
-                control.bottom + Dips(44)
-            };
-            DrawTextLine(
-                hdc,
-                label,
-                description,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        };
-
-        paintEqualizerOptionCard(settingsEqualizerStartupToggleRect_);
-        paintEqualizerOptionCard(settingsEqualizerRememberDeviceToggleRect_);
-        paintEqualizerOptionCard(settingsEqualizerAutoApplyToggleRect_);
-        paintEqualizerOptionCard(settingsEqualizerPreventClippingToggleRect_);
-        paintEqualizerOptionCard(settingsEqualizerTrayToggleRect_);
-        paintEqualizerOptionCard(settingsEqualizerTechnicalToggleRect_);
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerStartupToggleRect_,
-            equalizerPage_.EnableOnStartup(),
-            L"Turn EQ on when Rex starts");
-        drawEqualizerDescription(
-            settingsEqualizerStartupToggleRect_,
-            L"Forces the selected output's saved EQ profile on when Rex's Toolkit starts.");
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerRememberDeviceToggleRect_,
-            equalizerPage_.RememberPerDevice(),
-            L"Remember each output");
-        drawEqualizerDescription(
-            settingsEqualizerRememberDeviceToggleRect_,
-            L"Keeps separate headphone and EQ choices for each endpoint.");
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerAutoApplyToggleRect_,
-            equalizerPage_.AutomaticallyApplyDeviceProfile(),
-            L"Apply when output changes");
-        drawEqualizerDescription(
-            settingsEqualizerAutoApplyToggleRect_,
-            L"Loads the matching profile after a default-device change.");
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerPreventClippingToggleRect_,
-            equalizerPage_.PreventClipping(),
-            L"Prevent clipping");
-        drawEqualizerDescription(
-            settingsEqualizerPreventClippingToggleRect_,
-            L"Automatically reserves headroom for positive EQ boosts.");
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerTrayToggleRect_,
-            equalizerPage_.TrayControlsEnabled(),
-            L"Show tray controls");
-        drawEqualizerDescription(
-            settingsEqualizerTrayToggleRect_,
-            L"Adds EQ toggle and preset shortcuts to the tray menu.");
-
-        PaintCheckbox(
-            hdc,
-            settingsEqualizerTechnicalToggleRect_,
-            equalizerPage_.ShowTechnicalControls(),
-            L"Show technical controls");
-        drawEqualizerDescription(
-            settingsEqualizerTechnicalToggleRect_,
-            L"Shows backend status and maintenance controls under Customize EQ.");
-
-        RECT profileStatus {
-            settingsControlLeft,
-            settingsTop + Dips(440),
-            settingsControlRight,
-            settingsTop + Dips(498)
-        };
-        FillRoundRect(hdc, profileStatus, Dips(10), kInputBackground);
-        StrokeRoundRect(hdc, profileStatus, Dips(10), kBorder);
-        RECT profileStatusTitle = ShrinkRect(profileStatus, Dips(14), Dips(6));
-        profileStatusTitle.bottom = profileStatusTitle.top + Dips(22);
-        DrawTextLine(
-            hdc,
-            L"Headphone profiles",
-            profileStatusTitle,
-            navFont_,
-            kTextPrimary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        std::wstring databaseText = L"Database version: ";
-        databaseText += equalizerPage_.HeadphoneDatabaseVersion();
-        RECT profileStatusText = profileStatusTitle;
-        profileStatusText.top = profileStatusTitle.bottom;
-        profileStatusText.bottom = profileStatus.bottom - Dips(5);
-        DrawTextLine(
-            hdc,
-            databaseText.c_str(),
-            profileStatusText,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-        PaintButton(hdc, settingsEqualizerSetupButtonRect_, L"Set Up Audio", true);
-        PaintButton(hdc, settingsEqualizerProfilesButtonRect_, L"Update Profiles", false);
-        if (appSettings_.betaFeaturesEnabled)
-        {
-            PaintButton(hdc, settingsEqualizerDiagnosticsButtonRect_, L"Diagnostics", false);
-        }
-
-        RECT privacyNote {
-            settingsControlLeft,
-            settingsEqualizerSetupButtonRect_.bottom + Dips(20),
-            settingsControlRight,
-            settingsEqualizerSetupButtonRect_.bottom + Dips(74)
-        };
-        DrawTextLine(
-            hdc,
-            L"Audio processing stays local. The bundled audio engine installs only after you confirm; profile updates download data over HTTPS.",
-            privacyNote,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        return;
-    }
-
-
-    if (settingsSection_ == SettingsSection::MacroRecorder)
-    {
-        drawSectionTitle(L"Macro Recorder", L"Set default hotkeys, capture behavior, and playback options.");
-        const bool macroBusy = macroRecorderService_.IsRecording() || macroPlaybackService_.IsPlaying();
-
-        drawLabel(L"Record toggle hotkey", settingsMacroRecordHotkeyButtonRect_);
-        PaintButton(hdc, settingsMacroRecordHotkeyButtonRect_, MacroRecordHotkeyLabel().c_str(), false, awaitingMacroRecordHotkey_, !macroBusy);
-
-        drawLabel(L"Playback hotkey", settingsMacroPlayHotkeyButtonRect_);
-        PaintButton(hdc, settingsMacroPlayHotkeyButtonRect_, MacroPlayHotkeyLabel().c_str(), false, awaitingMacroPlayHotkey_, !macroBusy);
-
-        drawLabel(L"Emergency stop hotkey", settingsMacroStopHotkeyButtonRect_);
-        PaintButton(hdc, settingsMacroStopHotkeyButtonRect_, MacroStopHotkeyLabel().c_str(), false, awaitingMacroStopHotkey_, !macroBusy);
-
-        drawLabel(L"Mouse recording mode", settingsMacroMouseModeButtonRect_);
-        PaintDropdownButton(hdc, settingsMacroMouseModeButtonRect_, MacroMouseModeLabel().c_str(), !macroBusy);
-
-        drawLabel(L"Mouse capture rate", settingsMacroCaptureRateButtonRect_);
-        PaintDropdownButton(hdc, settingsMacroCaptureRateButtonRect_, MacroCaptureRateLabel().c_str(), !macroBusy);
-
-        drawLabel(L"Playback speed", settingsMacroPlaybackSpeedButtonRect_);
-        PaintDropdownButton(hdc, settingsMacroPlaybackSpeedButtonRect_, MacroPlaybackSpeedLabel().c_str(), !macroBusy);
-
-        drawLabel(L"Start delay", settingsMacroStartDelayButtonRect_);
-        PaintDropdownButton(hdc, settingsMacroStartDelayButtonRect_, MacroStartDelayLabel().c_str(), !macroBusy);
-
-        drawLabel(L"Loop mode", settingsMacroLoopToggleRect_);
-        PaintDropdownButton(hdc, settingsMacroLoopToggleRect_, MacroLoopModeLabel().c_str(), !macroBusy);
-        PaintCheckbox(hdc, settingsMacroTargetToggleRect_, macroPlaybackOptions_.requireTargetFocused, L"Require original window focus");
-
-        RECT statusBox {
-            settingsMacroStartDelayButtonRect_.left,
-            settingsMacroStartDelayButtonRect_.bottom + Dips(34),
-            panel.right - Dips(28),
-            settingsMacroStartDelayButtonRect_.bottom + Dips(104)
-        };
-        FillRoundRect(hdc, statusBox, Dips(12), kInputBackground);
-        StrokeRoundRect(hdc, statusBox, Dips(12), kBorder);
-        RECT statusText = ShrinkRect(statusBox, Dips(14), Dips(8));
-        std::wstring status = macroStatusMessage_.empty()
-            ? L"Macros record only while explicitly armed or recording. Emergency stop remains available during playback."
-            : macroStatusMessage_;
-        DrawTextLine(hdc, status.c_str(), statusText, bodyFont_, kTextSecondary, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        return;
-    }
-
-    if (settingsSection_ == SettingsSection::Appearance)
-    {
-        drawSectionTitle(L"Appearance", L"Build a look that feels personal while keeping every tool clear and readable.");
-        if (appearanceTab_ == AppearanceTab::BackgroundStudio)
-        {
-            PaintButton(hdc, settingsResetBackgroundButtonRect_, L"Reset Background", false);
-        }
-        PaintButton(hdc, settingsResetAppearanceButtonRect_, L"Reset Appearance", false);
-
-
-        auto paintSectionHeader = [&](const RECT& section, const wchar_t* title, const wchar_t* subtitle, int rightInset)
-        {
-            RECT titleRect {
-                section.left,
-                section.top,
-                section.right - rightInset,
-                section.top + Dips(30)
-            };
-            DrawTextLine(hdc, title, titleRect, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT subtitleRect {
-                section.left,
-                titleRect.bottom + Dips(1),
-                section.right - rightInset,
-                titleRect.bottom + Dips(25)
-            };
-            DrawTextLine(hdc, subtitle, subtitleRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        };
-        auto paintSectionDivider = [&](const RECT& section)
-        {
-            RECT divider { section.left, section.bottom - Dips(1), section.right, section.bottom };
-            FillSolidRect(hdc, divider, kBorder);
-        };
-        auto paintSlider = [&](const wchar_t* label, const RECT& track, const RECT& thumb, int value, const wchar_t* suffix, bool enabled)
-        {
-            if (!HasArea(track))
-            {
-                return;
-            }
-            const COLORREF labelColor = enabled ? kTextSecondary : kDisabledText;
-            RECT labelRect { track.left, track.top - Dips(31), track.right, track.top - Dips(9) };
-            RECT valueRect = labelRect;
-            DrawTextLine(hdc, label, labelRect, bodyFont_, labelColor, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            const std::wstring display = std::to_wstring(value) + suffix;
-            DrawTextLine(hdc, display.c_str(), valueRect, bodyFont_, labelColor, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            PaintModernSlider(hdc, track, thumb, enabled);
-        };
-
-        RECT appearancePaintClip {};
-        const int appearanceClipType = GetClipBox(hdc, &appearancePaintClip);
-        const auto sectionVisible = [&](const RECT& section)
-        {
-            return appearanceClipType == ERROR ||
-                (appearanceClipType != NULLREGION && RectsOverlap(section, appearancePaintClip));
-        };
-
-        RECT appearanceTabBar {
-            settingsAppearancePageTabRects_.front().left - Dips(4),
-            settingsAppearancePageTabRects_.front().top - Dips(4),
-            settingsAppearancePageTabRects_.back().right + Dips(4),
-            settingsAppearancePageTabRects_.front().bottom + Dips(4)
-        };
-        if (sectionVisible(appearanceTabBar))
-        {
-            FillUiSurfaceRoundRect(
-                hdc,
-                appearanceTabBar,
-                Dips(12),
-                kInputBackground,
-                UiSurfaceRole::Control);
-            StrokeRoundRect(hdc, appearanceTabBar, Dips(12), kBorder);
-
-            const std::array<const wchar_t*, 3> appearanceTabNames {
-                L"Themes",
-                L"Background Studio",
-                L"Interface"
-            };
-            const std::array<AppearanceTab, 3> appearanceTabs {
-                AppearanceTab::Themes,
-                AppearanceTab::BackgroundStudio,
-                AppearanceTab::Interface
-            };
-            for (size_t index = 0; index < settingsAppearancePageTabRects_.size(); ++index)
-            {
-                const RECT& bounds = settingsAppearancePageTabRects_[index];
-                RECT paintRect = bounds;
-                const bool selected = appearanceTab_ == appearanceTabs[index];
-                const bool hovered = hasHoveredButton_ && EqualRect(&bounds, &hoveredButtonRect_);
-                const bool pressed = hasPressedButton_ && EqualRect(&bounds, &pressedButtonRect_);
-                if (pressed)
-                {
-                    OffsetRect(&paintRect, 0, Dips(1));
-                }
-                FillRoundRect(
-                    hdc,
-                    paintRect,
-                    Dips(8),
-                    selected ? kDropdownSelected : hovered ? kPanelHover : kInputBackground);
-                StrokeRoundRect(
-                    hdc,
-                    paintRect,
-                    Dips(8),
-                    selected ? BlendColor(kAccentSoft, kAccent, 48) : hovered ? kBorder : kInputBackground);
-                DrawTextLine(
-                    hdc,
-                    appearanceTabNames[index],
-                    paintRect,
-                    navFont_,
-                    selected || hovered ? kTextPrimary : kTextSecondary,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-        }
-
-        if (appearanceTab_ == AppearanceTab::Themes &&
-            sectionVisible(settingsAppearanceThemeSectionRect_))
-        {
-        paintSectionHeader(
-            settingsAppearanceThemeSectionRect_,
-            L"Theme & clock",
-            L"Pick a palette and format the top-bar clock.",
-            Dips(160));
-        PaintButton(hdc, settingsUseDefaultThemeButtonRect_, L"Default Theme", false);
-
-        const std::array<AppTheme, 6> themeValues {
-            AppTheme::Dark,
-            AppTheme::Light,
-            AppTheme::Midnight,
-            AppTheme::Forest,
-            AppTheme::Rose,
-            AppTheme::HighContrast
-        };
-        const std::array<const wchar_t*, 6> themeNames {
-            L"Dark",
-            L"Light",
-            L"Midnight",
-            L"Forest",
-            L"Rose",
-            L"High Contrast"
-        };
-        for (size_t index = 0; index < settingsThemePresetRects_.size(); ++index)
-        {
-            RECT card = settingsThemePresetRects_[index];
-            const bool selected = appSettings_.theme == themeValues[index];
-            const bool hovered = hasHoveredButton_ && EqualRect(&card, &hoveredButtonRect_);
-            const bool pressed = hasPressedButton_ && EqualRect(&card, &pressedButtonRect_);
-            if (pressed)
-            {
-                card = ShrinkRect(card, Dips(1), Dips(1));
-            }
-            const COLORREF cardBackground = selected
-                ? kDropdownSelected
-                : hovered
-                ? kDropdownHover
-                : kInputBackground;
-            FillRoundRect(hdc, card, Dips(10), cardBackground);
-            StrokeRoundRect(
-                hdc,
-                card,
-                Dips(10),
-                selected ? kAccent : hovered ? BlendColor(kBorder, kAccent, 42) : kBorder);
-
-            const ThemePalette palette = PaletteForTheme(themeValues[index]);
-            const int swatchSize = Dips(32);
-            RECT swatch {
-                card.left + Dips(11),
-                card.top + ((card.bottom - card.top) - swatchSize) / 2,
-                card.left + Dips(11) + swatchSize,
-                card.top + ((card.bottom - card.top) + swatchSize) / 2
-            };
-            FillRoundRect(hdc, swatch, Dips(8), palette.appBackground);
-            StrokeRoundRect(hdc, swatch, Dips(8), palette.border);
-            RECT miniPanel = ShrinkRect(swatch, Dips(6), Dips(6));
-            FillRoundRect(hdc, miniPanel, Dips(4), palette.panelBackground);
-            RECT miniAccent {
-                miniPanel.left,
-                miniPanel.bottom - Dips(5),
-                miniPanel.right,
-                miniPanel.bottom
-            };
-            FillRoundRect(hdc, miniAccent, Dips(3), palette.accent);
-
-            RECT nameRect {
-                swatch.right + Dips(9),
-                card.top,
-                card.right - Dips(9),
-                card.bottom
-            };
-            DrawTextLine(
-                hdc,
-                themeNames[index],
-                nameRect,
-                bodyFont_,
-                selected || hovered ? kTextPrimary : kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        }
-
-        drawLabel(L"Date and time format", settingsClockFormatButtonRect_);
-        PaintDropdownButton(hdc, settingsClockFormatButtonRect_, ClockFormatLabel().c_str(), true);
-        drawLabel(L"Top-bar preview", settingsClockPreviewRect_);
-        FillRoundRect(hdc, settingsClockPreviewRect_, Dips(10), kInputBackground);
-        StrokeRoundRect(hdc, settingsClockPreviewRect_, Dips(10), kBorder);
-        RECT clockPreviewText = ShrinkRect(settingsClockPreviewRect_, Dips(12), 0);
-        DrawTextLine(
-            hdc,
-            CurrentDateTimeLabel().c_str(),
-            clockPreviewText,
-            bodyFont_,
-            kTextSecondary,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        paintSectionDivider(settingsAppearanceThemeSectionRect_);
-        }
-
-        if (appearanceTab_ == AppearanceTab::BackgroundStudio &&
-            sectionVisible(settingsAppearanceBackgroundSectionRect_))
-        {
-        paintSectionHeader(
-            settingsAppearanceBackgroundSectionRect_,
-            L"Background Studio",
-            L"Choose a canvas, preview it in the app, then refine the finish.",
-            0);
-
-        const std::array<const wchar_t*, 3> backgroundModeNames {
-            L"Default",
-            L"Custom image",
-            L"Gradient"
-        };
-        const std::array<const wchar_t*, 3> backgroundModeDescriptions {
-            L"Theme background",
-            L"Your own image",
-            L"Two-color blend"
-        };
-        const std::array<const wchar_t*, 3> compactBackgroundModeNames {
-            L"Default",
-            L"Image",
-            L"Gradient"
-        };
-        const std::array<const wchar_t*, 3> compactBackgroundModeDescriptions {
-            L"Theme",
-            L"Your image",
-            L"Two colors"
-        };
-        const bool compactBackgroundModeCards =
-            settingsAppearanceBackgroundSectionRect_.right - settingsAppearanceBackgroundSectionRect_.left < Dips(780);
-        for (size_t index = 0; index < settingsBackgroundModeRects_.size(); ++index)
-        {
-            RECT card = settingsBackgroundModeRects_[index];
-            const bool selected = static_cast<int>(appSettings_.appearance.backgroundType) == static_cast<int>(index);
-            const bool hovered = hasHoveredButton_ && EqualRect(&card, &hoveredButtonRect_);
-            const bool pressed = hasPressedButton_ && EqualRect(&card, &pressedButtonRect_);
-            if (pressed)
-            {
-                card = ShrinkRect(card, Dips(1), Dips(1));
-            }
-            FillRoundRect(
-                hdc,
-                card,
-                Dips(10),
-                selected ? kDropdownSelected : hovered ? kDropdownHover : kInputBackground);
-            StrokeRoundRect(
-                hdc,
-                card,
-                Dips(10),
-                selected ? kAccent : hovered ? BlendColor(kBorder, kAccent, 42) : kBorder);
-
-            const int sampleSize = Dips(42);
-            RECT sample {
-                card.left + Dips(12),
-                card.top + ((card.bottom - card.top) - sampleSize) / 2,
-                card.left + Dips(12) + sampleSize,
-                card.top + ((card.bottom - card.top) + sampleSize) / 2
-            };
-            if (index == 0)
-            {
-                FillRoundRect(hdc, sample, Dips(8), kAppBackground);
-                StrokeRoundRect(hdc, sample, Dips(8), kBorder);
-                RECT samplePanel = ShrinkRect(sample, Dips(7), Dips(7));
-                FillRoundRect(hdc, samplePanel, Dips(4), kPanelBackground);
-                RECT sampleAccent { samplePanel.left, samplePanel.bottom - Dips(5), samplePanel.right, samplePanel.bottom };
-                FillRoundRect(hdc, sampleAccent, Dips(3), kAccent);
-            }
-            else if (index == 1)
-            {
-                FillRoundRect(hdc, sample, Dips(8), kButtonBackground);
-                StrokeRoundRect(hdc, sample, Dips(8), kBorder);
-                if (customImageIconTinted_)
-                {
-                    RECT iconBounds = ShrinkRect(sample, Dips(8), Dips(8));
-                    PaintBitmap(hdc, customImageIconTinted_.get(), iconBounds);
-                }
-            }
-            else
-            {
-                Gdiplus::Graphics gradientGraphics(hdc);
-                gradientGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                Gdiplus::GraphicsPath gradientPath;
-                BuildRoundedPath(gradientPath, sample, Dips(8));
-                Gdiplus::LinearGradientBrush gradientBrush(
-                    Gdiplus::Point(sample.left, sample.top),
-                    Gdiplus::Point(sample.right, sample.bottom),
-                    AlphaColor(appSettings_.appearance.gradientColor1, 255),
-                    AlphaColor(appSettings_.appearance.gradientColor2, 255));
-                gradientGraphics.FillPath(&gradientBrush, &gradientPath);
-                StrokeRoundRect(hdc, sample, Dips(8), kBorder);
-            }
-
-            RECT modeTitle {
-                sample.right + Dips(11),
-                card.top + Dips(12),
-                card.right - Dips(10),
-                card.top + Dips(35)
-            };
-            const wchar_t* modeName = compactBackgroundModeCards
-                ? compactBackgroundModeNames[index]
-                : backgroundModeNames[index];
-            const wchar_t* modeDetail = compactBackgroundModeCards
-                ? compactBackgroundModeDescriptions[index]
-                : backgroundModeDescriptions[index];
-            DrawTextLine(hdc, modeName, modeTitle, bodyFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT modeDescription = modeTitle;
-            modeDescription.top = modeTitle.bottom;
-            modeDescription.bottom = card.bottom - Dips(9);
-            DrawTextLine(hdc, modeDetail, modeDescription, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        }
-
-        const BackgroundType backgroundType = appSettings_.appearance.backgroundType;
-        const bool customImageAppearance = backgroundType == BackgroundType::CustomImage;
-        const bool gradientAppearance = backgroundType == BackgroundType::Gradient;
-        const bool customBackgroundAppearance = customImageAppearance || gradientAppearance;
-        const int actionTop = settingsBackgroundModeRects_.front().bottom + Dips(16);
-        if (customImageAppearance)
-        {
-            PaintButton(
-                hdc,
-                settingsBackgroundChooseButtonRect_,
-                appSettings_.appearance.imageRelativePath.empty() ? L"Choose Image" : L"Change Image",
-                true);
-            PaintButton(
-                hdc,
-                settingsBackgroundRemoveButtonRect_,
-                L"Remove",
-                false,
-                false,
-                !appSettings_.appearance.imageRelativePath.empty());
-        }
-        else
-        {
-            RECT modeHint {
-                settingsAppearanceBackgroundSectionRect_.left,
-                actionTop,
-                customBackgroundAppearance
-                    ? settingsBackgroundEnabledToggleRect_.left - Dips(12)
-                    : settingsAppearanceBackgroundSectionRect_.right,
-                actionTop + Dips(42)
-            };
-            DrawTextLine(
-                hdc,
-                gradientAppearance
-                    ? L"Colors and direction are edited beside the preview. Changes apply immediately."
-                    : L"The selected theme supplies the background with no image processing or extra effects.",
-                modeHint,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        }
-        if (customBackgroundAppearance)
-        {
-            PaintCheckbox(
-                hdc,
-                settingsBackgroundEnabledToggleRect_,
-                appSettings_.appearance.backgroundEnabled,
-                L"Background enabled");
-        }
-
-        const bool imageEditorEnabled = customImageAppearance && appearanceSourceBitmap_;
-        if (customImageAppearance)
-        {
-            FillRoundRect(hdc, settingsAppearancePreviewRect_, Dips(14), kInputBackground);
-            StrokeRoundRect(hdc, settingsAppearancePreviewRect_, Dips(14), kBorder);
-
-            RECT workspaceTitle {
-                settingsAppearancePreviewRect_.left + Dips(16),
-                settingsAppearancePreviewRect_.top + Dips(8),
-                settingsAppearancePreviewRect_.right - Dips(16),
-                settingsAppearancePreviewRect_.top + Dips(30)
-            };
-            DrawTextLine(
-                hdc,
-                L"Position image",
-                workspaceTitle,
-                navFont_,
-                kTextPrimary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT workspaceHint {
-                workspaceTitle.left,
-                workspaceTitle.bottom,
-                workspaceTitle.right,
-                settingsAppearancePreviewCanvasRect_.top - Dips(5)
-            };
-            DrawTextLine(
-                hdc,
-                L"Drag to move. Scroll to zoom.",
-                workspaceHint,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-            PaintAppearancePreview(hdc, settingsAppearancePreviewCanvasRect_);
-            if (!appearanceSourceBitmap_)
-            {
-                RECT emptyMessage = ShrinkRect(
-                    settingsAppearancePreviewCanvasRect_,
-                    Dips(24),
-                    Dips(24));
-                DrawTextLine(
-                    hdc,
-                    L"Choose an image above to begin positioning it.",
-                    emptyMessage,
-                    bodyFont_,
-                    kTextSecondary,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-
-            RECT zoomLabel {
-                settingsAppearancePreviewRect_.left + Dips(14),
-                settingsAppearanceImageZoomTrackRect_.top - Dips(13),
-                settingsAppearanceImageZoomTrackRect_.left - Dips(8),
-                settingsAppearanceImageZoomTrackRect_.bottom + Dips(13)
-            };
-            DrawTextLine(hdc, L"Zoom", zoomLabel, bodyFont_, imageEditorEnabled ? kTextSecondary : kDisabledText, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            PaintModernSlider(
-                hdc,
-                settingsAppearanceImageZoomTrackRect_,
-                settingsAppearanceImageZoomThumbRect_,
-                imageEditorEnabled);
-            RECT zoomValue {
-                settingsAppearanceImageZoomTrackRect_.right + Dips(10),
-                settingsAppearancePreviewRotateLeftButtonRect_.top,
-                settingsAppearancePreviewRotateLeftButtonRect_.left - Dips(8),
-                settingsAppearancePreviewRotateLeftButtonRect_.bottom
-            };
-            const std::wstring zoomText = std::to_wstring(appSettings_.appearance.imageZoom) + L"%";
-            DrawTextLine(hdc, zoomText.c_str(), zoomValue, bodyFont_, imageEditorEnabled ? kTextSecondary : kDisabledText, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-
-            const auto paintRotationButton = [&](const RECT& button, bool clockwise)
-            {
-                const bool hovered = imageEditorEnabled && hasHoveredButton_ && EqualRect(&button, &hoveredButtonRect_);
-                const bool pressed = imageEditorEnabled && hasPressedButton_ && EqualRect(&button, &pressedButtonRect_);
-                RECT paintBounds = pressed ? ShrinkRect(button, Dips(1), Dips(1)) : button;
-                FillRoundRect(
-                    hdc,
-                    paintBounds,
-                    Dips(9),
-                    imageEditorEnabled
-                        ? pressed ? kButtonPressed : hovered ? kButtonHover : kButtonBackground
-                        : kDisabledBackground);
-                StrokeRoundRect(hdc, paintBounds, Dips(9), hovered ? kAccentSoft : kBorder);
-                const COLORREF iconColor = imageEditorEnabled ? kTextPrimary : kDisabledText;
-                RECT iconBounds = ShrinkRect(paintBounds, Dips(7), Dips(7));
-                PaintCircularArrowIcon(hdc, iconBounds, iconColor, clockwise);
-            };
-            paintRotationButton(settingsAppearancePreviewRotateLeftButtonRect_, false);
-            paintRotationButton(settingsAppearancePreviewRotateRightButtonRect_, true);
-            const bool angleHovered = imageEditorEnabled && hasHoveredButton_ &&
-                EqualRect(&settingsAppearanceImageRotationTrackRect_, &hoveredButtonRect_);
-            FillRoundRect(
-                hdc,
-                settingsAppearanceImageRotationTrackRect_,
-                Dips(9),
-                imageEditorEnabled ? angleHovered ? kButtonHover : kButtonBackground : kDisabledBackground);
-            StrokeRoundRect(
-                hdc,
-                settingsAppearanceImageRotationTrackRect_,
-                Dips(9),
-                imageEditorEnabled && (appSettings_.appearance.imageRotation == 0 || angleHovered) ? kAccentSoft : kBorder);
-            const std::wstring angleText = std::to_wstring(appSettings_.appearance.imageRotation) + L"\u00B0";
-            DrawTextLine(
-                hdc,
-                angleText.c_str(),
-                settingsAppearanceImageRotationTrackRect_,
-                bodyFont_,
-                imageEditorEnabled ? kTextPrimary : kDisabledText,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-            PaintButton(hdc, settingsAppearancePreviewFitButtonRect_, L"Fill", false, false, imageEditorEnabled);
-            PaintButton(hdc, settingsAppearancePreviewCenterButtonRect_, L"Center", false, false, imageEditorEnabled);
-            PaintButton(hdc, settingsAppearancePreviewResetButtonRect_, L"Reset", false, false, imageEditorEnabled);
-            RECT positionReadout {
-                settingsAppearancePreviewResetButtonRect_.right + Dips(14),
-                settingsAppearancePreviewResetButtonRect_.top,
-                settingsAppearancePreviewRect_.right - Dips(14),
-                settingsAppearancePreviewResetButtonRect_.bottom
-            };
-            const std::wstring positionText = L"Position  X " +
-                std::to_wstring(appSettings_.appearance.offsetX) + L"   Y " +
-                std::to_wstring(appSettings_.appearance.offsetY);
-            DrawTextLine(
-                hdc,
-                positionText.c_str(),
-                positionReadout,
-                bodyFont_,
-                imageEditorEnabled ? kTextSecondary : kDisabledText,
-                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        }
-        else
-        {
-            PaintAppearancePreview(hdc, settingsAppearancePreviewRect_);
-        }
-        if (customBackgroundAppearance)
-        {
-            FillRoundRect(hdc, settingsAppearanceEditorRect_, Dips(12), kInputBackground);
-            StrokeRoundRect(hdc, settingsAppearanceEditorRect_, Dips(12), kBorder);
-            RECT editorTitle {
-                settingsAppearanceEditorRect_.left + Dips(20),
-                settingsAppearanceEditorRect_.top + Dips(14),
-                settingsAppearanceEditorRect_.right - Dips(20),
-                settingsAppearanceEditorRect_.top + Dips(39)
-            };
-            DrawTextLine(
-                hdc,
-                customImageAppearance ? L"Image finish" : L"Gradient finish",
-                editorTitle,
-                navFont_,
-                kTextPrimary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT editorHint = editorTitle;
-            editorHint.top = editorTitle.bottom;
-            editorHint.bottom = editorHint.top + Dips(25);
-            DrawTextLine(
-                hdc,
-                customImageAppearance
-                    ? L"Tune clarity, contrast, and theme blending."
-                    : L"Shape the blend while readability protection keeps content clear.",
-                editorHint,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-            drawLabel(L"Effect preset", settingsBackgroundPresetButtonRect_);
-            PaintDropdownButton(hdc, settingsBackgroundPresetButtonRect_, BackgroundPresetLabel().c_str(), true);
-            drawLabel(L"Vignette", settingsBackgroundVignetteButtonRect_);
-            PaintDropdownButton(hdc, settingsBackgroundVignetteButtonRect_, BackgroundVignetteLabel().c_str(), true);
-
-            if (customImageAppearance)
-            {
-                paintSlider(L"Image opacity", settingsBackgroundOpacityTrackRect_, settingsBackgroundOpacityThumbRect_, appSettings_.appearance.opacity, L"%", true);
-                paintSlider(L"Blur", settingsBackgroundBlurTrackRect_, settingsBackgroundBlurThumbRect_, appSettings_.appearance.blur, L" px", true);
-                paintSlider(L"Darken", settingsBackgroundDarkenTrackRect_, settingsBackgroundDarkenThumbRect_, appSettings_.appearance.darken, L"%", true);
-                paintSlider(L"Theme tint", settingsBackgroundTintTrackRect_, settingsBackgroundTintThumbRect_, appSettings_.appearance.tintStrength, L"%", true);
-                PaintCheckbox(hdc, settingsBackgroundBlendToggleRect_, appSettings_.appearance.blendWithTheme, L"Blend with theme");
-            }
-            else
-            {
-                drawLabel(L"Color 1", settingsGradientColor1ButtonRect_);
-                FillRoundRect(hdc, settingsGradientColor1ButtonRect_, Dips(10), appSettings_.appearance.gradientColor1);
-                StrokeRoundRect(hdc, settingsGradientColor1ButtonRect_, Dips(10), kBorder);
-                drawLabel(L"Color 2", settingsGradientColor2ButtonRect_);
-                FillRoundRect(hdc, settingsGradientColor2ButtonRect_, Dips(10), appSettings_.appearance.gradientColor2);
-                StrokeRoundRect(hdc, settingsGradientColor2ButtonRect_, Dips(10), kBorder);
-                drawLabel(L"Direction", settingsGradientDirectionButtonRect_);
-                PaintDropdownButton(hdc, settingsGradientDirectionButtonRect_, GradientDirectionLabel().c_str(), true);
-                paintSlider(L"Gradient intensity", settingsGradientIntensityTrackRect_, settingsGradientIntensityThumbRect_, appSettings_.appearance.gradientIntensity, L"%", true);
-                paintSlider(L"Darken", settingsBackgroundDarkenTrackRect_, settingsBackgroundDarkenThumbRect_, appSettings_.appearance.darken, L"%", true);
-                paintSlider(L"Theme tint", settingsBackgroundTintTrackRect_, settingsBackgroundTintThumbRect_, appSettings_.appearance.tintStrength, L"%", true);
-                PaintCheckbox(hdc, settingsGradientBlendToggleRect_, appSettings_.appearance.gradientBlendWithTheme, L"Blend with theme");
-            }
-            PaintCheckbox(hdc, settingsBackgroundReadabilityToggleRect_, appSettings_.appearance.protectReadability, L"Protect readability");
-        }
-        paintSectionDivider(settingsAppearanceBackgroundSectionRect_);
-        }
-
-        if (appearanceTab_ == AppearanceTab::Interface &&
-            sectionVisible(settingsAppearanceInterfaceSectionRect_))
-        {
-        paintSectionHeader(
-            settingsAppearanceInterfaceSectionRect_,
-            L"Interface surfaces",
-            L"Choose how the toolkit sits over its background. Every option keeps text and inputs readable.",
-            0);
-
-        const std::array<const wchar_t*, 3> surfaceNames {
-            L"Solid",
-            L"Translucent",
-            L"Glass"
-        };
-        const std::array<const wchar_t*, 3> surfaceDescriptions {
-            L"Maximum contrast",
-            L"Soft depth",
-            L"Frosted layers"
-        };
-        for (size_t index = 0; index < settingsUiSurfaceStyleRects_.size(); ++index)
-        {
-            RECT card = settingsUiSurfaceStyleRects_[index];
-            const bool selected = static_cast<int>(appSettings_.appearance.uiSurfaceStyle) == static_cast<int>(index);
-            const bool hovered = hasHoveredButton_ && EqualRect(&card, &hoveredButtonRect_);
-            const bool pressed = hasPressedButton_ && EqualRect(&card, &pressedButtonRect_);
-            if (pressed)
-            {
-                card = ShrinkRect(card, Dips(1), Dips(1));
-            }
-            FillUiSurfaceRoundRect(
-                hdc,
-                card,
-                Dips(12),
-                selected ? kDropdownSelected : hovered ? kPanelHover : kInputBackground,
-                UiSurfaceRole::Control);
-            StrokeRoundRect(hdc, card, Dips(12), selected ? kAccent : hovered ? kAccentSoft : kBorder);
-
-            RECT sample {
-                card.left + Dips(12),
-                card.top + Dips(16),
-                card.left + Dips(58),
-                card.bottom - Dips(16)
-            };
-            {
-                Gdiplus::Graphics sampleGraphics(hdc);
-                sampleGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                Gdiplus::GraphicsPath samplePath;
-                BuildRoundedPath(samplePath, sample, Dips(9));
-                Gdiplus::LinearGradientBrush sampleBackdrop(
-                    Gdiplus::Point(sample.left, sample.top),
-                    Gdiplus::Point(sample.right, sample.bottom),
-                    AlphaColor(kAccent, 190),
-                    AlphaColor(kGold, 150));
-                sampleGraphics.FillPath(&sampleBackdrop, &samplePath);
-
-                RECT sampleLayer = ShrinkRect(sample, Dips(7), Dips(8));
-                sampleLayer.top += Dips(5);
-                Gdiplus::GraphicsPath layerPath;
-                BuildRoundedPath(layerPath, sampleLayer, Dips(6));
-                const BYTE layerAlpha = index == 0 ? 255 : index == 1 ? 178 : 116;
-                Gdiplus::SolidBrush layerBrush(AlphaColor(kPanelBackground, layerAlpha));
-                sampleGraphics.FillPath(&layerBrush, &layerPath);
-                if (index == 2)
-                {
-                    Gdiplus::LinearGradientBrush frostBrush(
-                        Gdiplus::Point(sampleLayer.left, sampleLayer.top),
-                        Gdiplus::Point(sampleLayer.right, sampleLayer.bottom),
-                        AlphaColor(RGB(255, 255, 255), 34),
-                        AlphaColor(kAccent, 3));
-                    sampleGraphics.FillPath(&frostBrush, &layerPath);
-                }
-                Gdiplus::Pen layerBorder(AlphaColor(RGB(255, 255, 255), index == 0 ? 70 : 118), 1.0f);
-                sampleGraphics.DrawPath(&layerBorder, &layerPath);
-            }
-
-            RECT cardTitleRect {
-                sample.right + Dips(11),
-                card.top + Dips(17),
-                card.right - Dips(10),
-                card.top + Dips(41)
-            };
-            DrawTextLine(
-                hdc,
-                surfaceNames[index],
-                cardTitleRect,
-                navFont_,
-                selected || hovered ? kTextPrimary : kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT descriptionRect = cardTitleRect;
-            descriptionRect.top = cardTitleRect.bottom + Dips(1);
-            descriptionRect.bottom = card.bottom - Dips(12);
-            DrawTextLine(
-                hdc,
-                surfaceDescriptions[index],
-                descriptionRect,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        }
-        paintSlider(
-            L"Surface strength",
-            settingsUiSurfaceOpacityTrackRect_,
-            settingsUiSurfaceOpacityThumbRect_,
-            appSettings_.appearance.uiSurfaceOpacity,
-            L"%",
-            appSettings_.appearance.uiSurfaceStyle != UiSurfaceStyle::Solid);
-        paintSectionDivider(settingsAppearanceInterfaceSectionRect_);
-        }
-
-        if (appearanceTab_ == AppearanceTab::Interface &&
-            sectionVisible(settingsAppearanceColorSectionRect_))
-        {
-        paintSectionHeader(
-            settingsAppearanceColorSectionRect_,
-            L"Interface colors",
-            L"Choose the accent used for highlights and interactive edge lighting.",
-            0);
-
-        const auto colorLabel = [](COLORREF color)
-        {
-            wchar_t value[8] {};
-            swprintf_s(
-                value,
-                std::size(value),
-                L"#%02X%02X%02X",
-                static_cast<unsigned int>(GetRValue(color)),
-                static_cast<unsigned int>(GetGValue(color)),
-                static_cast<unsigned int>(GetBValue(color)));
-            return std::wstring(value);
-        };
-        auto paintColorChoice = [&](const RECT& bounds,
-                                    const wchar_t* title,
-                                    const wchar_t* description,
-                                    COLORREF color,
-                                    bool custom)
-        {
-            RECT card = bounds;
-            const bool hovered =
-                hasHoveredButton_ && EqualRect(&bounds, &hoveredButtonRect_);
-            const bool pressed =
-                hasPressedButton_ && EqualRect(&bounds, &pressedButtonRect_);
-            if (pressed)
-            {
-                card = ShrinkRect(card, Dips(1), Dips(1));
-            }
-            FillUiSurfaceRoundRect(
-                hdc,
-                card,
-                Dips(12),
-                hovered ? BlendColor(kInputBackground, kAccent, 6) : kInputBackground,
-                UiSurfaceRole::Control);
-            StrokeRoundRect(
-                hdc,
-                card,
-                Dips(12),
-                hovered ? kAccentSoft : kBorder);
-
-            const int swatchSize = Dips(42);
-            RECT swatch {
-                card.left + Dips(16),
-                card.top + ((card.bottom - card.top) - swatchSize) / 2,
-                card.left + Dips(16) + swatchSize,
-                card.top + ((card.bottom - card.top) + swatchSize) / 2
-            };
-            FillRoundRect(hdc, swatch, Dips(12), color);
-            StrokeRoundRect(
-                hdc,
-                swatch,
-                Dips(12),
-                BlendColor(kBorder, kTextSecondary, 38));
-
-            const int actionWidth = Dips(76);
-            RECT actionRect {
-                card.right - Dips(14) - actionWidth,
-                card.top + Dips(18),
-                card.right - Dips(14),
-                card.bottom - Dips(18)
-            };
-            RECT titleRect {
-                swatch.right + Dips(14),
-                card.top + Dips(9),
-                actionRect.left - Dips(10),
-                card.top + Dips(33)
-            };
-            DrawTextLine(
-                hdc,
-                title,
-                titleRect,
-                navFont_,
-                kTextPrimary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            RECT descriptionRect {
-                titleRect.left,
-                titleRect.bottom,
-                titleRect.right,
-                titleRect.bottom + Dips(22)
-            };
-            DrawTextLine(
-                hdc,
-                description,
-                descriptionRect,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            std::wstring status = custom ? L"Custom  " : L"Theme default  ";
-            status += colorLabel(color);
-            RECT statusRect {
-                titleRect.left,
-                descriptionRect.bottom,
-                titleRect.right,
-                card.bottom - Dips(8)
-            };
-            DrawTextLine(
-                hdc,
-                status.c_str(),
-                statusRect,
-                bodyFont_,
-                custom ? kAccent : kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            DrawTextLine(
-                hdc,
-                L"Change",
-                actionRect,
-                bodyFont_,
-                hovered ? kTextPrimary : kAccent,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        };
-
-        paintColorChoice(
-            settingsHighlightColorButtonRect_,
-            L"Highlight color",
-            L"Active tabs, selections, primary accents, and border edge glow.",
-            kAccent,
-            appSettings_.appearance.customHighlightColorEnabled);
-        PaintButton(
-            hdc,
-            settingsUseThemeInterfaceColorsButtonRect_,
-            L"Use Theme Color",
-            false,
-            false,
-            appSettings_.appearance.customHighlightColorEnabled);
-        paintSectionDivider(settingsAppearanceColorSectionRect_);
-        }
-
-        if (appearanceTab_ == AppearanceTab::Interface &&
-            sectionVisible(settingsAppearanceMotionSectionRect_))
-        {
-        paintSectionHeader(
-            settingsAppearanceMotionSectionRect_,
-            L"Motion & effects",
-            L"Choose how much interactive movement and lighting the toolkit uses.",
-            0);
-
-        auto paintEffectToggle = [&](const RECT& bounds,
-                                     const wchar_t* title,
-                                     const wchar_t* description,
-                                     bool enabled,
-                                     UINT_PTR animationKey)
-        {
-            RECT card = bounds;
-            const bool hovered =
-                hasHoveredButton_ && EqualRect(&bounds, &hoveredButtonRect_);
-            const bool pressed =
-                hasPressedButton_ && EqualRect(&bounds, &pressedButtonRect_);
-            if (pressed)
-            {
-                card = ShrinkRect(card, Dips(1), Dips(1));
-            }
-
-            FillUiSurfaceRoundRect(
-                hdc,
-                card,
-                Dips(12),
-                hovered
-                    ? BlendColor(kInputBackground, kAccent, 6)
-                    : kInputBackground,
-                UiSurfaceRole::Control);
-            StrokeRoundRect(
-                hdc,
-                card,
-                Dips(12),
-                hovered ? kAccentSoft : kBorder);
-
-            RECT switchTrack {
-                card.right - Dips(70),
-                card.top + ((card.bottom - card.top) - Dips(30)) / 2,
-                card.right - Dips(18),
-                card.top + ((card.bottom - card.top) + Dips(30)) / 2
-            };
-            PaintToggleSwitch(hdc, switchTrack, enabled, animationKey, hovered, pressed);
-
-            RECT titleRect {
-                card.left + Dips(18),
-                card.top + Dips(12),
-                switchTrack.left - Dips(16),
-                card.top + Dips(39)
-            };
-            DrawTextLine(
-                hdc,
-                title,
-                titleRect,
-                navFont_,
-                kTextPrimary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-            RECT descriptionRect {
-                titleRect.left,
-                titleRect.bottom,
-                titleRect.right,
-                card.bottom - Dips(10)
-            };
-            DrawTextLine(
-                hdc,
-                description,
-                descriptionRect,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        };
-
-        paintEffectToggle(
-            settingsBorderEdgeGlowToggleRect_,
-            L"Border edge glow",
-            L"Follows the pointer across tool cards and top navigation.",
-            appSettings_.appearance.borderEdgeGlowEnabled,
-            kBorderEdgeGlowToggleAnimationKey);
-        paintEffectToggle(
-            settingsSmoothScrollingToggleRect_,
-            L"Smooth scrolling",
-            L"Softens mouse-wheel movement across tools and lists.",
-            appSettings_.appearance.smoothScrollingEnabled,
-            kSmoothScrollingToggleAnimationKey);
-        paintSectionDivider(settingsAppearanceMotionSectionRect_);
-        }
-
-
-        return;
-    }
-
-    if (settingsSection_ == SettingsSection::Updates)
-    {
-        settingsDownloadUpdateButtonRect_ = {};
-        drawSectionTitle(L"Updates", L"Check here for releases, then download and install available updates inside the app.");
-        PaintButton(
-            hdc,
-            settingsCheckUpdatesButtonRect_,
-            updateChecking_ ? L"Checking..." : L"Check for Updates",
-            true,
-            updateChecking_,
-            !updateChecking_ && !updateInstalling_);
-
-        RECT resultPanel {
-            panel.left + Dips(28),
-            settingsCheckUpdatesButtonRect_.bottom + Dips(28),
-            panel.right - Dips(28),
-            panel.bottom - Dips(28)
-        };
-        FillRoundRect(hdc, resultPanel, Dips(14), kInputBackground);
-        StrokeRoundRect(hdc, resultPanel, Dips(14), kBorder);
-
-        RECT resultTitle {
-            resultPanel.left + Dips(20),
-            resultPanel.top + Dips(16),
-            resultPanel.right - Dips(20),
-            resultPanel.top + Dips(46)
-        };
-
-        if (updateChecking_)
-        {
-            DrawTextLine(hdc, L"Checking for updates...", resultTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            return;
-        }
-
-        if (!hasUpdateResult_)
-        {
-            DrawTextLine(hdc, L"Ready to check for updates.", resultTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            RECT body = resultTitle;
-            body.top = resultTitle.bottom + Dips(6);
-            body.bottom = body.top + Dips(34);
-            DrawTextLine(
-                hdc,
-                L"The app will compare this install with the latest release manifest.",
-                body,
-                bodyFont_,
-                kTextSecondary,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            return;
-        }
-
-        if (updateResult_.status == UpdateCheckStatus::UpdateAvailable)
-        {
-            DrawTextLine(hdc, L"Update available", resultTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        }
-        else if (updateResult_.status == UpdateCheckStatus::UpToDate)
-        {
-            DrawTextLine(hdc, L"Rex's Toolkit is up to date.", resultTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        }
-        else
-        {
-            DrawTextLine(hdc, L"Could not check for updates.", resultTitle, navFont_, RGB(240, 170, 100), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        }
-
-        RECT detailRect {
-            resultTitle.left,
-            resultTitle.bottom + Dips(8),
-            resultTitle.right,
-            resultTitle.bottom + Dips(34)
-        };
-        std::wstring detail = L"Current version: ";
-        detail += updateResult_.currentVersion.empty() ? APP_VERSION : updateResult_.currentVersion;
-        if (!updateResult_.latestVersion.empty())
-        {
-            detail += L"    Latest version: ";
-            detail += updateResult_.latestVersion;
-        }
-        DrawTextLine(hdc, detail.c_str(), detailRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-        if (updateResult_.status == UpdateCheckStatus::UpdateAvailable)
-        {
-            const int innerLeft = resultPanel.left + Dips(20);
-            const int innerRight = resultPanel.right - Dips(20);
-            const int buttonWidth = std::min(Dips(182), std::max(Dips(142), innerRight - innerLeft));
-            const int buttonHeight = Dips(44);
-            const int bottomButtonTop = resultPanel.bottom - Dips(20) - buttonHeight;
-            settingsDownloadUpdateButtonRect_ = {
-                innerLeft,
-                bottomButtonTop,
-                innerLeft + buttonWidth,
-                bottomButtonTop + buttonHeight
-            };
-
-            const int sideBySideButtonLeft = innerRight - buttonWidth;
-            const bool canUseSideBySide = sideBySideButtonLeft - detailRect.left >= Dips(260);
-            if (canUseSideBySide)
-            {
-                settingsDownloadUpdateButtonRect_.left = sideBySideButtonLeft;
-                settingsDownloadUpdateButtonRect_.right = innerRight;
-                settingsDownloadUpdateButtonRect_.top = detailRect.bottom + Dips(16);
-                settingsDownloadUpdateButtonRect_.bottom = settingsDownloadUpdateButtonRect_.top + buttonHeight;
-            }
-
-            const int notesRight = canUseSideBySide
-                ? settingsDownloadUpdateButtonRect_.left - Dips(18)
-                : innerRight;
-            RECT notesTitle {
-                detailRect.left,
-                detailRect.bottom + Dips(16),
-                notesRight,
-                detailRect.bottom + Dips(42)
-            };
-            DrawTextLine(hdc, L"Release notes", notesTitle, bodyFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-
-            int noteTop = notesTitle.bottom + Dips(4);
-            const int notesBottom = canUseSideBySide
-                ? resultPanel.bottom - Dips(20)
-                : settingsDownloadUpdateButtonRect_.top - Dips(12);
-            const size_t noteCount = std::min<size_t>(updateResult_.releaseNotes.size(), 5);
-            for (size_t index = 0; index < noteCount; ++index)
-            {
-                if (noteTop + Dips(24) > notesBottom)
-                {
-                    break;
-                }
-                std::wstring note = L"- " + updateResult_.releaseNotes[index];
-                RECT noteRect { notesTitle.left, noteTop, notesRight, noteTop + Dips(24) };
-                DrawTextLine(hdc, note.c_str(), noteRect, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                noteTop += Dips(24);
-            }
-
-            PaintButton(hdc, settingsDownloadUpdateButtonRect_, updateInstalling_ ? L"Working..." : L"Download Update", true, updateInstalling_, !updateInstalling_);
-            if (!updateInstallStatus_.empty())
-            {
-                RECT installStatusRect {
-                    canUseSideBySide ? settingsDownloadUpdateButtonRect_.left : innerLeft,
-                    settingsDownloadUpdateButtonRect_.bottom + Dips(6),
-                    innerRight,
-                    settingsDownloadUpdateButtonRect_.bottom + Dips(30)
-                };
-                DrawTextLine(
-                    hdc,
-                    updateInstallStatus_.c_str(),
-                    installStatusRect,
-                    bodyFont_,
-                    kTextSecondary,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            }
-        }
-        return;
-    }
-
-    drawSectionTitle(L"About", L"App details, project links, and bundled dependencies.");
-
-    struct InfoRow
-    {
-        const wchar_t* label;
-        std::wstring value;
-    };
-
-    const std::vector<InfoRow> rows {
-        { L"App name", L"Rex's Toolkit" },
-        { L"Version", APP_VERSION },
-        { L"Build date", APP_BUILD_DATE },
-        { L"Developer", L"Rexarater" },
-        { L"Special thanks", L"Addion" },
-        { L"Licenses", L"See THIRD_PARTY_LICENSES.md beside the app for bundled and integrated component notices." },
-        { L"Third-party tools", L"yt-dlp, FFmpeg, Essentia, Equalizer APO, AutoEq, libdatachannel, OpenSSL, Interception, AniList, WIC" }
-    };
-
-    int rowTop = panel.top + Dips(94);
-    for (size_t index = 0; index < rows.size(); ++index)
-    {
-        const InfoRow& row = rows[index];
-        const bool longValue = index >= 5;
-        const int rowHeight = Dips(longValue ? 48 : 34);
-        RECT labelRect {
-            panel.left + Dips(28),
-            rowTop,
-            panel.left + Dips(168),
-            rowTop + rowHeight
-        };
-        RECT valueRect {
-            labelRect.right + Dips(16),
-            rowTop,
-            panel.right - Dips(28),
-            rowTop + rowHeight
-        };
-        const UINT labelFormat = longValue
-            ? DT_LEFT | DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS
-            : DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-        DrawTextLine(hdc, row.label, labelRect, bodyFont_, kTextSecondary, labelFormat);
-        DrawTextLine(
-            hdc,
-            row.value.c_str(),
-            valueRect,
-            bodyFont_,
-            kTextPrimary,
-            longValue
-                ? DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS
-                : DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        rowTop += rowHeight;
-    }
-
-    RECT linksDivider {
-        panel.left + Dips(28),
-        rowTop + Dips(8),
-        panel.right - Dips(28),
-        rowTop + Dips(9)
-    };
-    FillSolidRect(hdc, linksDivider, kBorder);
-    RECT linksTitle {
-        linksDivider.left,
-        linksDivider.bottom + Dips(7),
-        linksDivider.right,
-        settingsGithubButtonRect_.top - Dips(7)
-    };
-    DrawTextLine(hdc, L"Project links", linksTitle, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    PaintButton(hdc, settingsGithubButtonRect_, L"GitHub", false);
-    PaintButton(hdc, settingsReportIssueButtonRect_, L"Report Issue", false);
-}
-
-void ToolkitApp::PaintSettingsSectionTab(HDC hdc, const RECT& bounds, const wchar_t* label, SettingsSection section)
-{
-    const bool selected = settingsSection_ == section;
-    const bool hovered = hasHoveredButton_ && EqualRect(&bounds, &hoveredButtonRect_);
-    FillRoundRect(
-        hdc,
-        bounds,
-        Dips(11),
-        selected ? kDropdownSelected : hovered ? kPanelHover : kPanelBackground);
-    StrokeRoundRect(
-        hdc,
-        bounds,
-        Dips(11),
-        selected ? BlendColor(kAccentSoft, kAccent, 44) : hovered ? kBorder : kPanelBackground);
-    if (selected)
-    {
-        RECT accentBar {
-            bounds.left + Dips(5),
-            bounds.top + Dips(10),
-            bounds.left + Dips(8),
-            bounds.bottom - Dips(10)
-        };
-        FillRoundRect(hdc, accentBar, Dips(2), kAccent);
-    }
-    RECT textRect = bounds;
-    textRect.left += selected ? Dips(20) : Dips(14);
-    textRect.right -= Dips(14);
-    DrawTextLine(
-        hdc,
-        label,
-        textRect,
-        navFont_,
-        selected || hovered ? kTextPrimary : kTextSecondary,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    LayoutPreferences(hdc);
 }
 
 void ToolkitApp::PaintProgressBar(HDC hdc, const RECT& bounds, double progress)
@@ -19925,8 +18091,17 @@ void ToolkitApp::OpenDropdown(
     reminderCalendarOpen_ = false;
 
     const int itemStride = Dips(kDropdownItemStrideDip);
-    const int height = static_cast<int>(dropdownLabels_.size()) * itemStride + Dips(kDropdownPaddingDip * 2);
     const int gap = Dips(7);
+    dropdownRows_=static_cast<int>(labels.size());
+    dropdownFirst_=settingsWheelDelta_=0;
+    if (kind==DropdownKind::SettingsChoice)
+    {
+        const int space=std::max(anchor.top-contentRect_.top-Dips(8),clientRect_.bottom-Dips(18)-anchor.bottom);
+        const int fit=std::max(1,(space-gap-Dips(kDropdownPaddingDip*2))/itemStride);
+        dropdownRows_=std::min({dropdownRows_,fit,8});
+        dropdownFirst_=std::clamp(selectedValue-dropdownRows_/2,0,int(labels.size())-dropdownRows_);
+    }
+    const int height=dropdownRows_*itemStride+Dips(kDropdownPaddingDip*2);
     dropdownRect_ = {
         anchor.left,
         anchor.bottom + gap,
@@ -20062,6 +18237,7 @@ void ToolkitApp::CloseDropdown()
     }
 
     const DropdownKind closingKind = activeDropdown_;
+    settingsChoice_={};
     RECT repaintBounds = PaddedRect(dropdownRect_, Dips(10));
     const RECT paddedAnchor = PaddedRect(dropdownAnchorRect_, Dips(4));
     if (HasArea(paddedAnchor))
@@ -20167,11 +18343,11 @@ void ToolkitApp::UpdateEqualizerPage()
     theme.surfaceStyle = static_cast<rex::ui::SurfaceStyle>(appSettings_.appearance.uiSurfaceStyle);
     theme.surfaceOpacity = appSettings_.appearance.uiSurfaceOpacity;
     theme.light = appSettings_.theme == AppTheme::Light;
-    theme.smoothScrollingEnabled = appSettings_.appearance.smoothScrollingEnabled;
+    theme.smoothScrollingEnabled = SmoothScrolling();
     equalizerPage_.SetTheme(theme);
     equalizerPage_.SetBetaFeaturesEnabled(appSettings_.betaFeaturesEnabled);
 
-    const bool visible = currentPage_ == Page::Tool && currentTool_ == ToolKind::Equalizer;
+    const bool visible = currentPage_ == Page::Tool && currentTool_ == ToolKind::Equalizer && !equalizerSettingsOpen_;
     if (!visible)
     {
         equalizerPage_.SetVisible(false);
@@ -20200,12 +18376,21 @@ void ToolkitApp::PaintDropdown(HDC hdc)
     const int itemStride = Dips(kDropdownItemStrideDip);
     const int itemHeight = Dips(kDropdownItemHeightDip);
     int itemTop = dropdownRect_.top + Dips(kDropdownPaddingDip);
-    for (size_t index = 0; index < dropdownLabels_.size(); ++index)
+    const bool scrollable = dropdownRows_ < int(dropdownLabels_.size());
+    if (scrollable)
+    {
+        const int track=dropdownRows_*itemStride;
+        const int count=int(dropdownLabels_.size());
+        const int top=itemTop+MulDiv(track,dropdownFirst_,count);
+        FillRoundRect(hdc,{dropdownRect_.right-Dips(8),top,dropdownRect_.right-Dips(4),
+            top+MulDiv(track,dropdownRows_,count)},Dips(2),kTextSecondary);
+    }
+    for (size_t index = dropdownFirst_; index < size_t(dropdownFirst_+dropdownRows_); ++index)
     {
         RECT itemRect {
             dropdownRect_.left + Dips(7),
             itemTop,
-            dropdownRect_.right - Dips(7),
+            dropdownRect_.right - Dips(scrollable?12:7),
             itemTop + itemHeight
         };
 
@@ -20260,11 +18445,17 @@ bool ToolkitApp::HandleDropdownClick(POINT point)
     const int itemStride = Dips(kDropdownItemStrideDip);
     const int itemHeight = Dips(kDropdownItemHeightDip);
     const int itemOffset = point.y - dropdownRect_.top - Dips(kDropdownPaddingDip);
+    if (dropdownRows_<int(dropdownLabels_.size()) && point.x >= dropdownRect_.right-Dips(12))
+    {
+        ScrollSettingChoices(MulDiv(itemOffset,int(dropdownLabels_.size()),itemStride*dropdownRows_)-dropdownRows_/2);
+        return true;
+    }
     if (itemOffset < 0 || itemOffset % itemStride >= itemHeight)
     {
         return true;
     }
-    const int index = itemOffset / itemStride;
+    if (itemOffset/itemStride >= dropdownRows_) return true;
+    const int index = dropdownFirst_ + itemOffset / itemStride;
     if (index < 0 || index >= static_cast<int>(dropdownLabels_.size()))
     {
         return true;
@@ -20276,6 +18467,11 @@ bool ToolkitApp::HandleDropdownClick(POINT point)
     }
 
     const int value = dropdownValues_[static_cast<size_t>(index)];
+    if (activeDropdown_==DropdownKind::SettingsChoice)
+    {
+        ChooseSetting(value);
+        return true;
+    }
     if (activeDropdown_ == DropdownKind::ReminderAlert)
     {
         auto found = std::find(
@@ -20589,73 +18785,6 @@ bool ToolkitApp::HandleDropdownClick(POINT point)
         return true;
     }
 
-    if (kind == DropdownKind::SettingsStartPage)
-    {
-        appSettings_.startPage = value == 1 ? DefaultStartPage::AllTools : DefaultStartPage::Favorites;
-        SaveAppSettings();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsClockFormat)
-    {
-        appSettings_.clockFormat = static_cast<ClockFormat>(value);
-        SaveAppSettings();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsTheme)
-    {
-        appSettings_.theme = static_cast<AppTheme>(value);
-        ApplyTheme();
-        SaveAppSettings();
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsBackgroundType)
-    {
-        appSettings_.appearance.backgroundType = static_cast<BackgroundType>(std::clamp(value, 0, 2));
-        appSettings_.appearance.backgroundEnabled = true;
-        RecalculateLayout();
-        SaveAndApplyAppearance(appSettings_.appearance.backgroundType == BackgroundType::CustomImage);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsBackgroundPreset)
-    {
-        ApplyAppearancePreset(static_cast<BackgroundPreset>(std::clamp(value, 0, 5)));
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsBackgroundScale)
-    {
-        appSettings_.appearance.scaleMode = static_cast<BackgroundScaleMode>(std::clamp(value, 0, 4));
-        SaveAndApplyAppearance(false);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsBackgroundPosition)
-    {
-        appSettings_.appearance.position = static_cast<BackgroundPosition>(std::clamp(value, 0, 9));
-        SaveAndApplyAppearance(false);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsBackgroundVignette)
-    {
-        appSettings_.appearance.vignette = static_cast<BackgroundVignette>(std::clamp(value, 0, 3));
-        SaveAndApplyAppearance(false);
-        return true;
-    }
-
-    if (kind == DropdownKind::SettingsGradientDirection)
-    {
-        appSettings_.appearance.gradientDirection = static_cast<GradientDirection>(std::clamp(value, 0, 3));
-        SaveAndApplyAppearance(false);
-        return true;
-    }
-
     if (kind == DropdownKind::SmartTransferExpiration)
     {
         smartTransferOptions_.expiration = static_cast<SmartTransferExpiration>(value);
@@ -20754,6 +18883,16 @@ RECT ToolkitApp::ButtonRectAtPoint(POINT point) const
         return IsPointInRect(rect, point) ? rect : RECT {};
     };
     RECT rect {};
+    if (toolHelpTool_ != ToolKind::None)
+    {
+        for (const RECT& candidate : { toolHelpCloseButtonRect_, toolHelpDoneButtonRect_ })
+        {
+            rect = hit(candidate);
+            if (rect.right > rect.left) return rect;
+        }
+        return {};
+    }
+
 
     if (animeImportSourceChoiceOpen_)
     {
@@ -20771,7 +18910,7 @@ RECT ToolkitApp::ButtonRectAtPoint(POINT point) const
 
     if (reminderAlert_.hasValue)
     {
-        for (const RECT& candidate : { reminderBannerCloseButtonRect_ })
+        for (const RECT& candidate : { reminderBannerCompleteButtonRect_, reminderBannerSnoozeButtonRect_, reminderBannerViewButtonRect_ })
         {
             rect = hit(candidate);
             if (rect.right > rect.left) return rect;
@@ -20797,150 +18936,10 @@ RECT ToolkitApp::ButtonRectAtPoint(POINT point) const
         }
     }
 
+    for (const auto& item:settingsItems_)
+        if (item.enabled && (!item.scrolls || point.y>=studioBodyTop_) && IsPointInRect(item.bounds,point)) return item.bounds;
     if (currentPage_ != Page::Tool)
     {
-        if (currentPage_ == Page::Settings)
-        {
-            for (const RECT& candidate : {
-                settingsGeneralTabRect_,
-                settingsEqualizerTabRect_,
-                settingsAppearanceTabRect_,
-                settingsUpdatesTabRect_,
-                settingsAboutTabRect_
-            })
-            {
-                rect = hit(candidate);
-                if (rect.right > rect.left) return rect;
-            }
-
-            if (settingsSection_ == SettingsSection::General)
-            {
-                for (const RECT& candidate : {
-                    settingsBrowseDefaultFolderButtonRect_,
-                    settingsStartPageButtonRect_,
-                    settingsMinimizeToTrayToggleRect_,
-                    settingsStartWithWindowsToggleRect_,
-                    settingsExplorerContextToggleRect_,
-                    settingsBetaFeaturesToggleRect_
-                })
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-            else if (settingsSection_ == SettingsSection::Equalizer)
-            {
-                for (const RECT& candidate : {
-                    settingsEqualizerStartupToggleRect_,
-                    settingsEqualizerRememberDeviceToggleRect_,
-                    settingsEqualizerAutoApplyToggleRect_,
-                    settingsEqualizerPreventClippingToggleRect_,
-                    settingsEqualizerTrayToggleRect_,
-                    settingsEqualizerTechnicalToggleRect_,
-                    settingsEqualizerSetupButtonRect_,
-                    settingsEqualizerProfilesButtonRect_,
-                    settingsEqualizerDiagnosticsButtonRect_
-                })
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-            else if (settingsSection_ == SettingsSection::MacroRecorder)
-            {
-                for (const RECT& candidate : {
-                    settingsMacroRecordHotkeyButtonRect_,
-                    settingsMacroPlayHotkeyButtonRect_,
-                    settingsMacroStopHotkeyButtonRect_,
-                    settingsMacroMouseModeButtonRect_,
-                    settingsMacroCaptureRateButtonRect_,
-                    settingsMacroPlaybackSpeedButtonRect_,
-                    settingsMacroStartDelayButtonRect_,
-                    settingsMacroLoopToggleRect_,
-                    settingsMacroTargetToggleRect_
-                })
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-            else if (settingsSection_ == SettingsSection::Appearance)
-            {
-                for (const RECT& candidate : settingsAppearancePageTabRects_)
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-                for (const RECT& candidate : settingsThemePresetRects_)
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-                for (const RECT& candidate : settingsBackgroundModeRects_)
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-                for (const RECT& candidate : settingsUiSurfaceStyleRects_)
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-                for (const RECT& candidate : {
-                    settingsThemeButtonRect_,
-                    settingsUseDefaultThemeButtonRect_,
-                    settingsClockFormatButtonRect_,
-                    settingsBackgroundTypeButtonRect_,
-                    settingsBackgroundEnabledToggleRect_,
-                    settingsBackgroundChooseButtonRect_,
-                    settingsBackgroundRemoveButtonRect_,
-                    settingsAppearancePreviewFitButtonRect_,
-                    settingsAppearancePreviewCenterButtonRect_,
-                    settingsAppearancePreviewResetButtonRect_,
-                    settingsAppearancePreviewRotateLeftButtonRect_,
-                    settingsAppearanceImageRotationTrackRect_,
-                    settingsAppearancePreviewRotateRightButtonRect_,
-                    settingsBackgroundPresetButtonRect_,
-                    settingsBackgroundBlendToggleRect_,
-                    settingsBackgroundReadabilityToggleRect_,
-                    settingsBackgroundScaleButtonRect_,
-                    settingsBackgroundPositionButtonRect_,
-                    settingsBackgroundVignetteButtonRect_,
-                    settingsGradientColor1ButtonRect_,
-                    settingsGradientColor2ButtonRect_,
-                    settingsGradientDirectionButtonRect_,
-                    settingsGradientBlendToggleRect_,
-                    settingsHighlightColorButtonRect_,
-                    settingsUseThemeInterfaceColorsButtonRect_,
-                    settingsBorderEdgeGlowToggleRect_,
-                    settingsSmoothScrollingToggleRect_,
-                    settingsResetBackgroundButtonRect_,
-                    settingsResetAppearanceButtonRect_
-                })
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-            else if (settingsSection_ == SettingsSection::Updates)
-            {
-                rect = hit(settingsCheckUpdatesButtonRect_);
-                if (rect.right > rect.left) return rect;
-                if (hasUpdateResult_ && updateResult_.status == UpdateCheckStatus::UpdateAvailable && !updateInstalling_)
-                {
-                    rect = hit(settingsDownloadUpdateButtonRect_);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-            else if (settingsSection_ == SettingsSection::About)
-            {
-                for (const RECT& candidate : { settingsGithubButtonRect_, settingsReportIssueButtonRect_ })
-                {
-                    rect = hit(candidate);
-                    if (rect.right > rect.left) return rect;
-                }
-            }
-        }
         return {};
     }
 
@@ -20950,6 +18949,7 @@ RECT ToolkitApp::ButtonRectAtPoint(POINT point) const
     if (currentTool_ == ToolKind::AutoClicker)
     {
         std::vector<RECT> candidates {
+            toolInfoButtonRect_,
             activationKeyButtonRect_,
             outputButtonButtonRect_,
             alternateOutputToggleRect_,
@@ -21361,6 +19361,19 @@ RECT ToolkitApp::ButtonRectAtPoint(POINT point) const
     return {};
 }
 
+RECT ToolkitApp::ButtonRepaintBounds(const RECT& button) const
+{
+    RECT bounds=PaddedRect(button,Dips(3));
+    if(currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance &&
+       RectsOverlap(button,rotationTools_))
+    {
+        // Rotation hints extend above and to the left of their icon buttons.
+        bounds.left=button.right-Dips(166);
+        bounds.top=button.top-Dips(42);
+    }
+    return bounds;
+}
+
 void ToolkitApp::UpdateButtonHover(POINT point)
 {
     RECT newHover = ButtonRectAtPoint(point);
@@ -21373,15 +19386,18 @@ void ToolkitApp::UpdateButtonHover(POINT point)
         const bool hadPreviousHover = hasHoveredButton_;
         hoveredButtonRect_ = newHover;
         hasHoveredButton_ = hasNewHover;
+        if(currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance &&
+           HasArea(studioStyleHint_) && (previousHover.bottom==studioStyleHint_.top || newHover.bottom==studioStyleHint_.top))
+            InvalidateRect(hwnd_,&studioStyleHint_,FALSE);
 
         if (hadPreviousHover)
         {
-            RECT repaint = PaddedRect(previousHover, Dips(3));
+            RECT repaint = ButtonRepaintBounds(previousHover);
             InvalidateRect(hwnd_, &repaint, FALSE);
         }
         if (hasNewHover)
         {
-            RECT repaint = PaddedRect(newHover, Dips(3));
+            RECT repaint = ButtonRepaintBounds(newHover);
             InvalidateRect(hwnd_, &repaint, FALSE);
         }
     }
@@ -21389,6 +19405,8 @@ void ToolkitApp::UpdateButtonHover(POINT point)
 
 bool ToolkitApp::IsPointOverInteractiveSurface(POINT point) const
 {
+    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security &&
+        (securityPage_.Interactive(point) || IsPointInRect(backButtonRect_,point))) return true;
     if (HasArea(ButtonRectAtPoint(point)) ||
         IsPointInRect(favoritesNavRect_, point) ||
         IsPointInRect(allToolsNavRect_, point) ||
@@ -21415,12 +19433,17 @@ bool ToolkitApp::IsPointOverInteractiveSurface(POINT point) const
 
 void ToolkitApp::ApplyCursorForPoint(POINT point) const
 {
+    if (favoriteDrag_.phase == rex::ui::FavoriteDrag::Phase::Dragging)
+    {
+        SetCursor(LoadCursorW(nullptr, PtInRect(&contentRect_, point) ? IDC_SIZEALL : IDC_NO));
+        return;
+    }
     const bool overAppearanceCanvas =
         currentPage_ == Page::Settings &&
         settingsSection_ == SettingsSection::Appearance &&
         appSettings_.appearance.backgroundType == BackgroundType::CustomImage &&
         appearanceSourceBitmap_ &&
-        IsPointInRect(settingsAppearancePreviewCanvasRect_, point);
+        (canvasPinned_ || point.y>=studioBodyTop_) && IsPointInRect(settingsAppearancePreviewCanvasRect_, point);
     const LPCWSTR cursorId = appearancePreviewDragging_ || overAppearanceCanvas
         ? IDC_SIZEALL
         : (IsPointOverInteractiveSurface(point) ? IDC_HAND : IDC_ARROW);
@@ -21429,7 +19452,7 @@ void ToolkitApp::ApplyCursorForPoint(POINT point) const
 
 void ToolkitApp::PaintToolCardEdgeGlow(HDC hdc, const RECT& card, POINT cursorPoint)
 {
-    if (!appSettings_.appearance.borderEdgeGlowEnabled ||
+    if (!EdgeLighting() ||
         !IsPointInRect(card, cursorPoint))
     {
         return;
@@ -21451,6 +19474,8 @@ void ToolkitApp::PaintToolCardEdgeGlow(HDC hdc, const RECT& card, POINT cursorPo
     graphics.SetClip(&edgeRing, Gdiplus::CombineModeIntersect);
     auto paintGlowPass = [&](int radius, COLORREF color, BYTE centerAlpha)
     {
+        radius=MulDiv(radius,appSettings_.appearance.glowRadius,100);
+        centerAlpha=BYTE(MulDiv(centerAlpha,appSettings_.appearance.glowIntensity,100));
         Gdiplus::GraphicsPath glowPath;
         glowPath.AddEllipse(
             cursorPoint.x - radius,
@@ -21799,13 +19824,17 @@ void ToolkitApp::PaintToolCardBase(
         card.right - Dips(18),
         iconRect.bottom + nameTopGap + nameHeight
     };
+    const bool wrapName = MeasureTextWidth(hdc, tool.name.c_str(), navFont_) > nameRect.right - nameRect.left &&
+        nameRect.top + Dips(46) + descriptionTopGap + Dips(20) <= card.bottom - footerReserve;
+    if (wrapName)
+        nameRect.bottom = nameRect.top + Dips(46);
     DrawTextLine(
         hdc,
         tool.name.c_str(),
         nameRect,
         navFont_,
         kTextPrimary,
-        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        DT_CENTER | DT_END_ELLIPSIS | (wrapName ? DT_WORDBREAK | DT_EDITCONTROL : DT_SINGLELINE | DT_VCENTER));
 
     RECT descriptionRect {
         card.left + Dips(20),
@@ -21868,8 +19897,98 @@ void ToolkitApp::PaintToolCardBase(
         hovered ? kTextPrimary : kTextSecondary);
 }
 
+void ToolkitApp::PaintFavoriteDrag(HDC hdc, const std::vector<const ToolDefinition*>& tools)
+{
+    using Drag = rex::ui::FavoriteDrag;
+    const auto& drag = favoriteDrag_;
+    const auto now = GetTickCount64();
+    const bool landing = drag.phase == Drag::Phase::Landing;
+    const double lift = drag.animate ? Drag::Ease(now - drag.liftedAt, 135) : 1.0;
+    const double amount = landing ? lift * (1.0 - Drag::Ease(now - drag.shiftedAt, Drag::slideMs)) : lift;
+    const int size = toolGrid_.cardSize;
+    const RECT slot = ToolCardRect(drag.target);
+    if (!landing)
+    {
+        Gdiplus::Graphics g(hdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::GraphicsPath outline;
+        BuildRoundedPath(outline, ShrinkRect(slot, 1, 1), Dips(18));
+        Gdiplus::SolidBrush tint(AlphaColor(kAccent, 23));
+        Gdiplus::Pen edge(AlphaColor(kAccent, 156), static_cast<float>(Dips(2)));
+        edge.SetDashStyle(Gdiplus::DashStyleDash);
+        g.FillPath(&tint, &outline);
+        g.DrawPath(&edge, &outline);
+    }
+
+    // Transform the existing premultiplied card pixels. Rebuilding the text
+    // and icon at a different size every frame would thrash the card cache.
+    auto draw = [&](size_t i, bool floating) {
+        const auto pos = drag.Position(i, toolGrid_, now);
+        RECT card{pos.x, pos.y, pos.x + size, pos.y + size};
+        RECT bounds = PaddedRect(card, Dips(26));
+        if (!RectVisible(hdc, &bounds)) return;
+        const auto& tool = *tools[i];
+        if (!floating)
+        {
+            // A slight staggered wiggle keeps neighboring cards legible at native resolution.
+            const double phase = (now - drag.liftedAt) * .024 + i * 2.4;
+            if (drag.animate)
+                OffsetRect(&card, std::lround(Dips(2) * amount * std::sin(phase)),
+                    std::lround(Dips(1) * amount * std::cos(phase)));
+            if (!PaintCachedToolCard(hdc, tool, card, false, false))
+                PaintToolCardBase(hdc, tool, card, false, false);
+            return;
+        }
+        auto* cache = EnsureToolCardCache(hdc, tool, size, size, false, false);
+        BITMAP bitmap{};
+        if (!cache || !GetObjectW(cache->bitmap, sizeof(bitmap), &bitmap) || !bitmap.bmBits)
+        {
+            PaintToolCardBase(hdc, tool, card, true, false);
+            return;
+        }
+        Gdiplus::Bitmap image(size, size, bitmap.bmWidthBytes, PixelFormat32bppPARGB,
+            static_cast<BYTE*>(bitmap.bmBits));
+        Gdiplus::Graphics g(hdc);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        const float half = size * .5f;
+        g.TranslateTransform(pos.x + half, pos.y + half);
+        const float scale = 1.f + static_cast<float>(amount) * .035f;
+        g.ScaleTransform(scale, scale);
+        g.TranslateTransform(-half, -half);
+        const RECT local{0, 0, size, size};
+        for (int blur : {10, 5, 2})
+        {
+            RECT shadow = PaddedRect(local, Dips(blur));
+            OffsetRect(&shadow, 0, Dips(6));
+            Gdiplus::GraphicsPath path;
+            BuildRoundedPath(path, shadow, Dips(18 + blur));
+            Gdiplus::SolidBrush shade(AlphaColor(RGB(0,0,0), static_cast<BYTE>(amount * 55)));
+            g.FillPath(&shade, &path);
+        }
+        Gdiplus::GraphicsPath backing;
+        BuildRoundedPath(backing, local, Dips(18));
+        Gdiplus::SolidBrush fill(AlphaColor(kPanelBackground, static_cast<BYTE>(amount * 240)));
+        g.FillPath(&fill, &backing);
+        g.DrawImage(&image, Gdiplus::Rect(0, 0, size, size), 0, 0, size, size, Gdiplus::UnitPixel);
+        Gdiplus::GraphicsPath outline;
+        BuildRoundedPath(outline, ShrinkRect(local, 1, 1), Dips(18));
+        Gdiplus::Pen edge(AlphaColor(kAccent, static_cast<BYTE>(amount * 220)), static_cast<float>(Dips(2)));
+        g.DrawPath(&edge, &outline);
+    };
+    for (size_t i = 0; i < tools.size(); ++i)
+        if (i != drag.source) draw(i, false);
+    draw(drag.source, true);
+}
+
 void ToolkitApp::PaintToolCards(HDC hdc, const std::vector<const ToolDefinition*>& tools)
 {
+    if (favoriteDrag_.Drawing() && tools.size() == favoriteDrag_.origins.size())
+    {
+        PaintFavoriteDrag(hdc, tools);
+        return;
+    }
     RECT clipBox {};
     const int clipType = GetClipBox(hdc, &clipBox);
     if (clipType == NULLREGION)
@@ -21904,7 +20023,7 @@ void ToolkitApp::PaintToolCards(HDC hdc, const std::vector<const ToolDefinition*
             PaintToolCardBase(hdc, tool, card, hovered, favoriteHovered);
         }
 
-        if (!appSettings_.appearance.borderEdgeGlowEnabled || !hovered)
+        if (!EdgeLighting() || !hovered)
         {
             continue;
         }
@@ -21933,7 +20052,11 @@ void ToolkitApp::PaintToolIcon(HDC hdc, ToolKind tool, const RECT& bounds)
     StrokeRoundRect(hdc, bounds, Dips(18), BlendColor(kBorder, kAccentSoft, 18));
 
     Gdiplus::Bitmap* icon = nullptr;
-    if (tool == ToolKind::AutoClicker)
+    if (tool == ToolKind::Security)
+    {
+        icon = securityIconTinted_.get();
+    }
+    else if (tool == ToolKind::AutoClicker)
     {
         icon = autoClickerIconTinted_.get();
     }
@@ -22140,6 +20263,11 @@ void ToolkitApp::PaintFavoriteStar(HDC hdc, const RECT& bounds, bool favorite, C
 
 void ToolkitApp::OnMouseMove(POINT point)
 {
+    if (favoriteDrag_.Captured())
+    {
+        UpdateFavoriteDrag(point, GetTickCount64());
+        return;
+    }
     if (!mouseLeaveTracking_)
     {
         TRACKMOUSEEVENT trackMouseEvent {};
@@ -22176,16 +20304,11 @@ void ToolkitApp::OnMouseMove(POINT point)
             appearancePreviewDragStartOffsetY_ + MulDiv(point.y - appearancePreviewDragStart_.y, 200, previewHeight),
             -100,
             100);
-        appearancePreviewBackgroundCacheDirty_ = true;
-        if (!appearancePreviewRedrawPending_)
-        {
-            appearancePreviewRedrawPending_ = true;
-            SetTimer(hwnd_, kAppearancePreviewTimerId, kAppearancePreviewRedrawMs, nullptr);
-        }
+        DraftLook();
         return;
     }
 
-    if (appearanceSliderDragging_ != AppearanceSlider::None)
+    if (activeAdjustment_)
     {
         UpdateAppearanceSliderFromPoint(point);
         return;
@@ -22219,7 +20342,14 @@ void ToolkitApp::OnMouseMove(POINT point)
         return;
     }
 
+    HoverStudio(point);
     UpdateButtonHover(point);
+    if (toolHelpTool_ != ToolKind::None)
+    {
+        ApplyCursorForPoint(point);
+        return;
+    }
+
     if (animeImportSourceChoiceOpen_)
     {
         return;
@@ -22270,7 +20400,8 @@ void ToolkitApp::OnMouseMove(POINT point)
             const int itemOffset = point.y - dropdownRect_.top - Dips(kDropdownPaddingDip);
             if (itemOffset >= 0 && itemOffset % itemStride < itemHeight)
             {
-                newHoverDropdownIndex = itemOffset / itemStride;
+                if (itemOffset/itemStride < dropdownRows_)
+                    newHoverDropdownIndex = dropdownFirst_ + itemOffset / itemStride;
             }
             if (newHoverDropdownIndex < 0 || newHoverDropdownIndex >= static_cast<int>(dropdownLabels_.size()))
             {
@@ -22342,7 +20473,7 @@ void ToolkitApp::OnMouseMove(POINT point)
     {
         const POINT previousPoint = navGlowPaintPoint_;
         navHoverPoint_ = point;
-        if (appSettings_.appearance.borderEdgeGlowEnabled &&
+        if (EdgeLighting() &&
             (std::abs(previousPoint.x - point.x) >= Dips(2) ||
              std::abs(previousPoint.y - point.y) >= Dips(2)))
         {
@@ -22421,7 +20552,7 @@ void ToolkitApp::OnMouseMove(POINT point)
             InvalidateRect(hwnd_, &repaint, FALSE);
         }
 
-        if (appSettings_.appearance.borderEdgeGlowEnabled &&
+        if (EdgeLighting() &&
             (std::abs(previousPoint.x - point.x) >= Dips(2) ||
              std::abs(previousPoint.y - point.y) >= Dips(2)))
         {
@@ -22463,7 +20594,19 @@ void ToolkitApp::OnMouseMove(POINT point)
 
 void ToolkitApp::OnLeftButtonDown(POINT point)
 {
+    FinishStudioHex(true);
+    CancelFavoriteDrag();
     CommitSmoothScrollAtVisualOffset();
+    if (toolHelpTool_ != ToolKind::None)
+    {
+        if (IsPointInRect(toolHelpCloseButtonRect_, point) ||
+            IsPointInRect(toolHelpDoneButtonRect_, point) ||
+            !IsPointInRect(toolHelpPanelRect_, point))
+        {
+            CloseToolHelp();
+        }
+        return;
+    }
     if (animeImportSourceChoiceOpen_)
     {
         if (IsPointInRect(animeImportChoiceAniListButtonRect_, point))
@@ -22618,9 +20761,20 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (reminderAlert_.hasValue)
     {
-        if (IsPointInRect(reminderBannerCloseButtonRect_, point))
+        const int reminderIndex = FindReminderIndexById(reminderAlert_.reminderId);
+        if (IsPointInRect(reminderBannerCompleteButtonRect_, point) && reminderIndex >= 0)
         {
-            DismissReminderBanner();
+            CompleteReminderAt(static_cast<size_t>(reminderIndex));
+            return;
+        }
+        if (IsPointInRect(reminderBannerSnoozeButtonRect_, point) && reminderIndex >= 0)
+        {
+            SnoozeReminderAlert(kReminderBannerSnoozeMinutes);
+            return;
+        }
+        if (IsPointInRect(reminderBannerViewButtonRect_, point))
+        {
+            ViewReminderFromBanner();
             return;
         }
     }
@@ -22633,9 +20787,9 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
             DismissUpdateNotification();
             return;
         }
-        if (IsPointInRect(updateBannerUpdateButtonRect_, point) && !updateInstalling_)
+        if (IsPointInRect(updateBannerUpdateButtonRect_, point))
         {
-            StartUpdateInstall();
+            HandleUpdateAction();
             return;
         }
     }
@@ -22673,674 +20827,46 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
         return;
     }
 
-    if (currentPage_ == Page::Settings)
+    if(currentPage_==Page::Settings && settingsSection_==SettingsSection::Appearance && IsPointInRect(contentRect_,point))
     {
-        if (IsPointInRect(settingsGeneralTabRect_, point))
-        {
-            settingsSection_ = SettingsSection::General;
-            CloseDropdown();
-            StopSmoothScroll();
-            scrollOffsetY_ = 0;
-            smoothScrollTargetOffsetY_ = 0;
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (IsPointInRect(settingsEqualizerTabRect_, point))
-        {
-            settingsSection_ = SettingsSection::Equalizer;
-            CloseDropdown();
-            StopSmoothScroll();
-            scrollOffsetY_ = 0;
-            smoothScrollTargetOffsetY_ = 0;
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (IsPointInRect(settingsAppearanceTabRect_, point))
-        {
-            settingsSection_ = SettingsSection::Appearance;
-            CloseDropdown();
-            StopSmoothScroll();
-            scrollOffsetY_ = 0;
-            smoothScrollTargetOffsetY_ = 0;
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (IsPointInRect(settingsUpdatesTabRect_, point))
-        {
-            settingsSection_ = SettingsSection::Updates;
-            CloseDropdown();
-            StopSmoothScroll();
-            scrollOffsetY_ = 0;
-            smoothScrollTargetOffsetY_ = 0;
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (IsPointInRect(settingsAboutTabRect_, point))
-        {
-            settingsSection_ = SettingsSection::About;
-            CloseDropdown();
-            StopSmoothScroll();
-            scrollOffsetY_ = 0;
-            smoothScrollTargetOffsetY_ = 0;
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsBrowseDefaultFolderButtonRect_, point))
-        {
-            BrowseDefaultOutputFolder();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsStartPageButtonRect_, point))
-        {
-            ShowSettingsStartPageDropdown();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsMinimizeToTrayToggleRect_, point))
-        {
-            appSettings_.minimizeToTrayOnClose = !appSettings_.minimizeToTrayOnClose;
-            SaveAppSettings();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsStartWithWindowsToggleRect_, point))
-        {
-            const bool requested = !appSettings_.startWithWindowsToTray;
-            std::wstring errorMessage;
-            if (!SetStartWithWindowsRegistration(requested, errorMessage))
+        StartAdjustment(point);
+        if(activeAdjustment_ || appearancePreviewDragging_) return;
+    }
+    if (!settingsItems_.empty() && IsPointInRect(contentRect_,point))
+    {
+        settingsFocus_ = -1;
+        for (const auto& item:settingsItems_)
+            if (item.enabled && (!item.scrolls || point.y>=studioBodyTop_) && IsPointInRect(item.bounds,point))
             {
-                if (errorMessage.empty())
-                {
-                    errorMessage = L"Windows could not update the startup setting.";
-                }
-                MessageBoxW(hwnd_, errorMessage.c_str(), L"Startup setting", MB_ICONWARNING | MB_OK);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                auto activate = item.activate;
+                activate();
                 return;
             }
-
-            appSettings_.startWithWindowsToTray = requested;
-            SaveAppSettings();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsBetaFeaturesToggleRect_, point))
-        {
-            appSettings_.betaFeaturesEnabled = !appSettings_.betaFeaturesEnabled;
-            SaveAppSettings();
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::Equalizer)
-        {
-            if (IsPointInRect(settingsEqualizerStartupToggleRect_, point))
-            {
-                equalizerPage_.SetEnableOnStartup(!equalizerPage_.EnableOnStartup());
-            }
-            else if (IsPointInRect(settingsEqualizerRememberDeviceToggleRect_, point))
-            {
-                equalizerPage_.SetRememberPerDevice(!equalizerPage_.RememberPerDevice());
-            }
-            else if (IsPointInRect(settingsEqualizerAutoApplyToggleRect_, point))
-            {
-                equalizerPage_.SetAutomaticallyApplyDeviceProfile(
-                    !equalizerPage_.AutomaticallyApplyDeviceProfile());
-            }
-            else if (IsPointInRect(settingsEqualizerPreventClippingToggleRect_, point))
-            {
-                equalizerPage_.SetPreventClipping(!equalizerPage_.PreventClipping());
-            }
-            else if (IsPointInRect(settingsEqualizerTrayToggleRect_, point))
-            {
-                equalizerPage_.SetTrayControlsEnabled(!equalizerPage_.TrayControlsEnabled());
-            }
-            else if (IsPointInRect(settingsEqualizerTechnicalToggleRect_, point))
-            {
-                equalizerPage_.SetShowTechnicalControls(!equalizerPage_.ShowTechnicalControls());
-            }
-            else if (IsPointInRect(settingsEqualizerSetupButtonRect_, point))
-            {
-                equalizerPage_.BeginBackendSetup();
-            }
-            else if (IsPointInRect(settingsEqualizerProfilesButtonRect_, point))
-            {
-                equalizerPage_.BeginProfileUpdate();
-            }
-            else if (appSettings_.betaFeaturesEnabled &&
-                IsPointInRect(settingsEqualizerDiagnosticsButtonRect_, point))
-            {
-                OpenTool(ToolKind::Equalizer);
-                equalizerPage_.OpenAdvanced(true);
-                return;
-            }
-            else
-            {
-                return;
-            }
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::General &&
-            IsPointInRect(settingsExplorerContextToggleRect_, point))
-        {
-            const bool requested = !appSettings_.mediaEditorExplorerIntegration;
-            std::wstring errorMessage;
-            if (!shellIntegrationService_.SetMediaEditorContextMenuEnabled(
-                requested,
-                AppExecutablePath(),
-                errorMessage))
-            {
-                if (errorMessage.empty())
-                {
-                    errorMessage = L"Windows could not update the File Explorer integration.";
-                }
-                MessageBoxW(hwnd_, errorMessage.c_str(), L"File Explorer integration", MB_ICONWARNING | MB_OK);
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                return;
-            }
-            appSettings_.mediaEditorExplorerIntegration = requested;
-            SaveAppSettings();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroRecordHotkeyButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                BeginMacroHotkeyBinding(kMacroRecordHotkeyId);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroPlayHotkeyButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                BeginMacroHotkeyBinding(kMacroPlayHotkeyId);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroStopHotkeyButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                BeginMacroHotkeyBinding(kMacroStopHotkeyId);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroMouseModeButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                OpenDropdown(
-                    DropdownKind::MacroMouseMode,
-                    settingsMacroMouseModeButtonRect_,
-                    { L"Relative (games)", L"Absolute screen", L"Window-relative" },
-                    {
-                        static_cast<int>(MacroMouseMode::Relative),
-                        static_cast<int>(MacroMouseMode::Absolute),
-                        static_cast<int>(MacroMouseMode::WindowRelative)
-                    },
-                    { true, true, true },
-                    static_cast<int>(macroRecordingMode_.mouseMode));
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroCaptureRateButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                OpenDropdown(
-                    DropdownKind::MacroCaptureRate,
-                    settingsMacroCaptureRateButtonRect_,
-                    { L"Low, 30 Hz", L"Normal, 60 Hz", L"High, 120 Hz", L"Very High, 240 Hz" },
-                    { 30, 60, 120, 240 },
-                    { true, true, true, true },
-                    macroRecordingMode_.captureRateHz);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroPlaybackSpeedButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                OpenDropdown(
-                    DropdownKind::MacroPlaybackSpeed,
-                    settingsMacroPlaybackSpeedButtonRect_,
-                    { L"0.5x", L"1.0x", L"1.5x", L"2.0x" },
-                    { 50, 100, 150, 200 },
-                    { true, true, true, true },
-                    static_cast<int>(std::round(macroPlaybackOptions_.speed * 100.0)));
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroStartDelayButtonRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                OpenDropdown(
-                    DropdownKind::MacroStartDelay,
-                    settingsMacroStartDelayButtonRect_,
-                    { L"None", L"3 seconds", L"5 seconds", L"10 seconds" },
-                    { 0, 3, 5, 10 },
-                    { true, true, true, true },
-                    macroPlaybackOptions_.startDelaySeconds);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroLoopToggleRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                OpenDropdown(
-                    DropdownKind::MacroLoopMode,
-                    settingsMacroLoopToggleRect_,
-                    { L"No loop", L"Play 2 times", L"Play 3 times", L"Play 5 times", L"Play 10 times", L"Until stopped" },
-                    { 1, 2, 3, 5, 10, -1 },
-                    { true, true, true, true, true, true },
-                    macroPlaybackOptions_.loopUntilStopped ? -1 : std::clamp(macroPlaybackOptions_.loopCount, 1, 999));
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::MacroRecorder &&
-            IsPointInRect(settingsMacroTargetToggleRect_, point))
-        {
-            if (!macroRecorderService_.IsRecording() && !macroPlaybackService_.IsPlaying())
-            {
-                macroPlaybackOptions_.requireTargetFocused = !macroPlaybackOptions_.requireTargetFocused;
-                SaveMacroRecorderSettings();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return;
-        }
-        if (settingsSection_ == SettingsSection::Appearance)
-        {
-            const std::array<AppearanceTab, 3> appearanceTabs {
-                AppearanceTab::Themes,
-                AppearanceTab::BackgroundStudio,
-                AppearanceTab::Interface
-            };
-            for (size_t index = 0; index < settingsAppearancePageTabRects_.size(); ++index)
-            {
-                if (!IsPointInRect(settingsAppearancePageTabRects_[index], point))
-                {
-                    continue;
-                }
-                if (appearanceTab_ != appearanceTabs[index])
-                {
-                    appearanceTab_ = appearanceTabs[index];
-                    CloseDropdown();
-                    appearanceSliderDragging_ = AppearanceSlider::None;
-                    appearancePreviewDragging_ = false;
-                    StopSmoothScroll();
-                    scrollOffsetY_ = 0;
-                    smoothScrollTargetOffsetY_ = 0;
-                    RecalculateLayout();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-                return;
-            }
-
-            const std::array<AppTheme, 6> themeValues {
-                AppTheme::Dark,
-                AppTheme::Light,
-                AppTheme::Midnight,
-                AppTheme::Forest,
-                AppTheme::Rose,
-                AppTheme::HighContrast
-            };
-            for (size_t index = 0; index < settingsThemePresetRects_.size(); ++index)
-            {
-                if (IsPointInRect(settingsThemePresetRects_[index], point))
-                {
-                    if (appSettings_.theme != themeValues[index])
-                    {
-                        appSettings_.theme = themeValues[index];
-                        ApplyTheme();
-                        SaveAppSettings();
-                    }
-                    return;
-                }
-            }
-        }
-        if (settingsSection_ == SettingsSection::Appearance &&
-            IsPointInRect(settingsThemeButtonRect_, point))
-        {
-            ShowSettingsThemeDropdown();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::Appearance &&
-            IsPointInRect(settingsClockFormatButtonRect_, point))
-        {
-            ShowSettingsClockFormatDropdown();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::Appearance)
-        {
-            AppearanceSettings& appearance = appSettings_.appearance;
-            if (IsPointInRect(settingsUseDefaultThemeButtonRect_, point))
-            {
-                appSettings_.theme = AppTheme::Dark;
-                ApplyTheme();
-                SaveAppSettings();
-                return;
-            }
-            for (size_t index = 0; index < settingsBackgroundModeRects_.size(); ++index)
-            {
-                if (IsPointInRect(settingsBackgroundModeRects_[index], point))
-                {
-                    const BackgroundType newType = static_cast<BackgroundType>(index);
-                    if (appearance.backgroundType != newType)
-                    {
-                        appearance.backgroundType = newType;
-                        appearance.backgroundEnabled = true;
-                        appearanceStatusMessage_.clear();
-                        RecalculateLayout();
-                        SaveAndApplyAppearance(newType == BackgroundType::CustomImage);
-                    }
-                    return;
-                }
-            }
-            if (IsPointInRect(settingsBackgroundTypeButtonRect_, point))
-            {
-                ShowSettingsBackgroundTypeDropdown();
-                return;
-            }
-            if (IsPointInRect(settingsBackgroundEnabledToggleRect_, point))
-            {
-                appearance.backgroundEnabled = !appearance.backgroundEnabled;
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::CustomImage && IsPointInRect(settingsBackgroundChooseButtonRect_, point))
-            {
-                ChooseAppearanceBackgroundImage();
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::CustomImage && IsPointInRect(settingsBackgroundRemoveButtonRect_, point))
-            {
-                RemoveAppearanceBackgroundImage();
-                return;
-            }
-            const bool imageEditorEnabled = appearance.backgroundType == BackgroundType::CustomImage && appearanceSourceBitmap_;
-            if (imageEditorEnabled && IsPointInRect(settingsAppearancePreviewFitButtonRect_, point))
-            {
-                appearance.imageZoom = 100;
-                appearance.offsetX = 0;
-                appearance.offsetY = 0;
-                RecalculateLayout();
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (imageEditorEnabled && IsPointInRect(settingsAppearancePreviewCenterButtonRect_, point))
-            {
-                appearance.offsetX = 0;
-                appearance.offsetY = 0;
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (imageEditorEnabled && IsPointInRect(settingsAppearancePreviewResetButtonRect_, point))
-            {
-                ResetAppearanceImageTransform();
-                return;
-            }
-            if (imageEditorEnabled && IsPointInRect(settingsAppearancePreviewRotateLeftButtonRect_, point))
-            {
-                appearance.imageRotation -= 15;
-                if (appearance.imageRotation < -180) appearance.imageRotation += 360;
-                const std::array<int, 5> snapAngles { -180, -90, 0, 90, 180 };
-                for (int angle : snapAngles)
-                {
-                    if (std::abs(appearance.imageRotation - angle) <= 4) appearance.imageRotation = angle;
-                }
-                RecalculateLayout();
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (imageEditorEnabled && IsPointInRect(settingsAppearancePreviewRotateRightButtonRect_, point))
-            {
-                appearance.imageRotation += 15;
-                if (appearance.imageRotation > 180) appearance.imageRotation -= 360;
-                const std::array<int, 5> snapAngles { -180, -90, 0, 90, 180 };
-                for (int angle : snapAngles)
-                {
-                    if (std::abs(appearance.imageRotation - angle) <= 4) appearance.imageRotation = angle;
-                }
-                RecalculateLayout();
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (imageEditorEnabled && IsPointInRect(settingsAppearanceImageRotationTrackRect_, point))
-            {
-                appearance.imageRotation = 0;
-                RecalculateLayout();
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (imageEditorEnabled &&
-                IsPointInRect(settingsAppearancePreviewCanvasRect_, point))
-            {
-                appearancePreviewDragging_ = true;
-                appearancePreviewDragStart_ = point;
-                appearancePreviewDragStartOffsetX_ = appearance.offsetX;
-                appearancePreviewDragStartOffsetY_ = appearance.offsetY;
-                SetCapture(hwnd_);
-                return;
-            }
-            if (IsPointInRect(settingsBackgroundPresetButtonRect_, point) && appearance.backgroundType != BackgroundType::Default)
-            {
-                ShowSettingsBackgroundPresetDropdown();
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::CustomImage && IsPointInRect(settingsBackgroundBlendToggleRect_, point))
-            {
-                appearance.blendWithTheme = !appearance.blendWithTheme;
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (IsPointInRect(settingsBackgroundReadabilityToggleRect_, point))
-            {
-                appearance.protectReadability = !appearance.protectReadability;
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            if (appearance.backgroundType != BackgroundType::Default && IsPointInRect(settingsBackgroundVignetteButtonRect_, point))
-            {
-                ShowSettingsBackgroundVignetteDropdown();
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::Gradient && IsPointInRect(settingsGradientColor1ButtonRect_, point))
-            {
-                ChooseAppearanceGradientColor(true);
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::Gradient && IsPointInRect(settingsGradientColor2ButtonRect_, point))
-            {
-                ChooseAppearanceGradientColor(false);
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::Gradient && IsPointInRect(settingsGradientDirectionButtonRect_, point))
-            {
-                ShowSettingsGradientDirectionDropdown();
-                return;
-            }
-            if (appearance.backgroundType == BackgroundType::Gradient && IsPointInRect(settingsGradientBlendToggleRect_, point))
-            {
-                appearance.gradientBlendWithTheme = !appearance.gradientBlendWithTheme;
-                SaveAndApplyAppearance(false);
-                return;
-            }
-            for (size_t index = 0; index < settingsUiSurfaceStyleRects_.size(); ++index)
-            {
-                if (IsPointInRect(settingsUiSurfaceStyleRects_[index], point))
-                {
-                    const UiSurfaceStyle nextStyle = static_cast<UiSurfaceStyle>(index);
-                    if (nextStyle == UiSurfaceStyle::Solid)
-                    {
-                        appearance.uiSurfaceOpacity = 100;
-                    }
-                    else if (nextStyle == UiSurfaceStyle::Glass && appearance.uiSurfaceOpacity > 82)
-                    {
-                        appearance.uiSurfaceOpacity = 72;
-                    }
-                    else if (nextStyle == UiSurfaceStyle::Translucent && appearance.uiSurfaceOpacity >= 100)
-                    {
-                        appearance.uiSurfaceOpacity = 86;
-                    }
-                    appearance.uiSurfaceStyle = nextStyle;
-                    CloseDropdown();
-                    RecalculateLayout();
-                    SaveAndApplyAppearance(false);
-                    return;
-                }
-            }
-            if (IsPointInRect(settingsHighlightColorButtonRect_, point))
-            {
-                ChooseAppearanceInterfaceColor();
-                return;
-            }
-            if (IsPointInRect(settingsUseThemeInterfaceColorsButtonRect_, point))
-            {
-                ResetAppearanceInterfaceColors();
-                return;
-            }
-            if (IsPointInRect(settingsBorderEdgeGlowToggleRect_, point))
-            {
-                appearance.borderEdgeGlowEnabled = !appearance.borderEdgeGlowEnabled;
-                if (!appearance.borderEdgeGlowEnabled)
-                {
-                    KillTimer(hwnd_, kToolGlowTimerId);
-                    toolGlowRedrawPending_ = false;
-                    navHoverPoint_ = { -32768, -32768 };
-                    navGlowPaintPoint_ = { -32768, -32768 };
-                    toolHoverPoint_ = { -32768, -32768 };
-                    toolGlowPaintPoint_ = { -32768, -32768 };
-                }
-                SaveAppSettings();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                return;
-            }
-            if (IsPointInRect(settingsSmoothScrollingToggleRect_, point))
-            {
-                appearance.smoothScrollingEnabled = !appearance.smoothScrollingEnabled;
-                if (!appearance.smoothScrollingEnabled)
-                {
-                    StopSmoothScroll();
-                }
-                SaveAppSettings();
-                InvalidateRect(hwnd_, &settingsAppearanceMotionSectionRect_, FALSE);
-                return;
-            }
-            if (IsPointInRect(settingsResetBackgroundButtonRect_, point))
-            {
-                ResetAppearanceBackground();
-                return;
-            }
-            if (IsPointInRect(settingsResetAppearanceButtonRect_, point))
-            {
-                ResetAppearance();
-                return;
-            }
-
-            const bool effectsEnabled = appearance.backgroundType != BackgroundType::Default;
-            const std::array<std::pair<AppearanceSlider, RECT>, 8> sliders {
-                std::pair { AppearanceSlider::Opacity, settingsBackgroundOpacityTrackRect_ },
-                std::pair { AppearanceSlider::Blur, settingsBackgroundBlurTrackRect_ },
-                std::pair { AppearanceSlider::Darken, settingsBackgroundDarkenTrackRect_ },
-                std::pair { AppearanceSlider::Tint, settingsBackgroundTintTrackRect_ },
-                std::pair { AppearanceSlider::GradientIntensity, settingsGradientIntensityTrackRect_ },
-                std::pair { AppearanceSlider::ImageZoom, settingsAppearanceImageZoomTrackRect_ },
-                std::pair { AppearanceSlider::UiSurfaceOpacity, settingsUiSurfaceOpacityTrackRect_ },
-                std::pair { AppearanceSlider::None, RECT {} }
-            };
-            for (const auto& [slider, track] : sliders)
-            {
-                bool enabled = effectsEnabled;
-                if (slider == AppearanceSlider::Opacity) enabled = appearance.backgroundType == BackgroundType::CustomImage;
-                if (slider == AppearanceSlider::Blur) enabled = appearance.backgroundType == BackgroundType::CustomImage;
-                if (slider == AppearanceSlider::GradientIntensity) enabled = appearance.backgroundType == BackgroundType::Gradient;
-                if (slider == AppearanceSlider::ImageZoom) enabled = imageEditorEnabled;
-                if (slider == AppearanceSlider::UiSurfaceOpacity) enabled = appearance.uiSurfaceStyle != UiSurfaceStyle::Solid;
-                if (slider != AppearanceSlider::None && enabled && HasArea(track) && IsPointInRect(PaddedRect(track, Dips(10)), point))
-                {
-                    appearanceSliderDragging_ = slider;
-                    SetCapture(hwnd_);
-                    UpdateAppearanceSliderFromPoint(point);
-                    return;
-                }
-            }
-        }
-        if (settingsSection_ == SettingsSection::Updates &&
-            IsPointInRect(settingsCheckUpdatesButtonRect_, point) && !updateChecking_)
-        {
-            StartUpdateCheck();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::Updates &&
-            IsPointInRect(settingsDownloadUpdateButtonRect_, point) &&
-            hasUpdateResult_ &&
-            updateResult_.status == UpdateCheckStatus::UpdateAvailable &&
-            !updateInstalling_)
-        {
-            StartUpdateInstall();
-            return;
-        }
-        if (settingsSection_ == SettingsSection::About &&
-            IsPointInRect(settingsGithubButtonRect_, point))
-        {
-            ShellExecuteW(hwnd_, L"open", L"https://github.com/Rexarater/rex-toolkit", nullptr, nullptr, SW_SHOWNORMAL);
-            return;
-        }
-        if (settingsSection_ == SettingsSection::About &&
-            IsPointInRect(settingsReportIssueButtonRect_, point))
-        {
-            ShellExecuteW(hwnd_, L"open", L"https://github.com/Rexarater/rex-toolkit/issues", nullptr, nullptr, SW_SHOWNORMAL);
-            return;
-        }
     }
 
-    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::MediaEditor)
+    if (equalizerSettingsOpen_) return;
+    if (currentPage_ == Page::Tool && IsPointInRect(backButtonRect_, point))
     {
-        if (IsPointInRect(backButtonRect_, point))
+        if (currentTool_ != ToolKind::Security || !securityPage_.Back())
         {
-            SelectPage(Page::AllTools);
+            SelectPage(toolReturnPage_);
         }
         return;
     }
 
-    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Equalizer)
+    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-        }
+        securityPage_.Click(point);
+        return;
+    }
+    if (currentPage_ == Page::Tool &&
+        (currentTool_ == ToolKind::MediaEditor || currentTool_ == ToolKind::Equalizer))
+    {
         return;
     }
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::SmartFileTransfer)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
         if (IsPointInRect(smartTransferSendTabRect_, point))
         {
             smartTransferTab_ = SmartTransferTab::Send;
@@ -23597,11 +21123,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::FileConverter)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
         if (!fileConverterConverting_ &&
             (IsPointInRect(converterDropZoneRect_, point) ||
              IsPointInRect(converterBrowseButtonRect_, point)))
@@ -23739,11 +21260,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::MediaDownloader)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
         if (IsPointInRect(mediaAnalyzeButtonRect_, point) && !mediaMusicAnalyzing_ && !mediaDownloading_)
         {
             AnalyzeMediaUrl();
@@ -23751,6 +21267,7 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
         }
         if (IsPointInRect(mediaClearButtonRect_, point) && !mediaAnalyzing_ && !mediaMusicAnalyzing_ && !mediaDownloading_)
         {
+            mediaDownloadService_.ClearAnalysisCache();
             SetWindowTextW(mediaUrlEdit_, L"");
             SetWindowTextW(mediaFileNameEdit_, L"");
             mediaDownloadJob_ = {};
@@ -23844,7 +21361,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::VideoCompressor)
     {
-        if (IsPointInRect(backButtonRect_, point)) { SelectPage(Page::AllTools); return; }
         if (IsPointInRect(videoCompressorBrowseButtonRect_, point)) { BrowseVideoCompressorInput(); return; }
         if (IsPointInRect(videoCompressorClearButtonRect_, point)) { ClearVideoCompressorInput(); return; }
         if (videoAnalysis_.filePath.empty()) { return; }
@@ -23910,11 +21426,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::AnimeTracker)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
 
         if (IsPointInRect(animeImportButtonRect_, point) &&
             !animeImporting_ &&
@@ -24184,11 +21695,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Reminders)
     {
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
         if (IsPointInRect(reminderNewButtonRect_, point))
         {
             SetReminderFormDefaults();
@@ -24335,11 +21841,6 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
             InvalidateRect(hwnd_, nullptr, FALSE);
         };
 
-        if (IsPointInRect(backButtonRect_, point))
-        {
-            SelectPage(Page::AllTools);
-            return;
-        }
         if (IsPointInRect(macroOverlayButtonRect_, point))
         {
             ToggleMacroOverlay();
@@ -24580,11 +22081,12 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
 
     if (currentPage_ == Page::Tool && currentTool_ == ToolKind::AutoClicker)
     {
-        if (IsPointInRect(backButtonRect_, point))
+        if (IsPointInRect(toolInfoButtonRect_, point))
         {
-            SelectPage(Page::AllTools);
+            OpenToolHelp(ToolKind::AutoClicker);
             return;
         }
+
 
         RECT sliderHitRect = speedSliderTrackRect_;
         sliderHitRect.top -= Dips(14);
@@ -24688,6 +22190,18 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
                     return;
                 }
 
+                if (currentPage_ == Page::Favorites && visibleTools.size() > 1)
+                {
+                    if (!PtInRect(&contentRect_, point)) return;
+                    SetFocus(hwnd_);
+                    SetCapture(hwnd_);
+                    if (GetCapture() == hwnd_)
+                    {
+                        favoriteDrag_.Press(index, visibleTools.size(), point, card, GetTickCount64());
+                        SetTimer(hwnd_, kFavoriteDragTimerId, rex::ui::FavoriteDrag::holdMs, nullptr);
+                        return;
+                    }
+                }
                 OpenTool(tool.kind);
                 return;
             }
@@ -24695,8 +22209,14 @@ void ToolkitApp::OnLeftButtonDown(POINT point)
     }
 }
 
-void ToolkitApp::OnLeftButtonUp(POINT)
+void ToolkitApp::OnLeftButtonUp(POINT point)
 {
+    if (favoriteDrag_.Captured())
+    {
+        FinishFavoriteDrag(point);
+        return;
+    }
+    securityPage_.EndDrag();
     if (scrollBarDragging_)
     {
         scrollBarDragging_ = false;
@@ -24722,32 +22242,11 @@ void ToolkitApp::OnLeftButtonUp(POINT)
         ReleaseCapture();
     }
 
-    if (appearanceSliderDragging_ != AppearanceSlider::None)
+    if(activeAdjustment_ || appearancePreviewDragging_)
     {
-        KillTimer(hwnd_, kAppearancePreviewTimerId);
-        appearancePreviewRedrawPending_ = false;
-        const AppearanceSlider finishedSlider = appearanceSliderDragging_;
-        appearanceSliderDragging_ = AppearanceSlider::None;
-        if (finishedSlider == AppearanceSlider::UiSurfaceOpacity)
-        {
-            ApplyUiSurfaceAppearance(appSettings_.appearance);
-            InvalidateToolCardCache();
-            SaveAppSettings();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-        else
-        {
-            SaveAndApplyAppearance(false);
-        }
-        ReleaseCapture();
-    }
-
-    if (appearancePreviewDragging_)
-    {
-        KillTimer(hwnd_, kAppearancePreviewTimerId);
-        appearancePreviewRedrawPending_ = false;
-        appearancePreviewDragging_ = false;
-        SaveAndApplyAppearance(false);
+        activeAdjustment_.reset();
+        appearancePreviewDragging_=false;
+        FinishLook();
         ReleaseCapture();
     }
 
@@ -24767,6 +22266,33 @@ void ToolkitApp::OnLeftButtonUp(POINT)
 
 void ToolkitApp::OnMouseWheel(int delta, POINT screenPoint)
 {
+    FinishStudioHex(true);
+    if (activeDropdown_==DropdownKind::SettingsChoice)
+    {
+        settingsWheelDelta_+=delta;
+        const int steps=settingsWheelDelta_/WHEEL_DELTA;
+        settingsWheelDelta_%=WHEEL_DELTA;
+        if (steps) ScrollSettingChoices(dropdownFirst_-steps*3);
+        return;
+    }
+    if (favoriteDrag_.phase == rex::ui::FavoriteDrag::Phase::Dragging)
+    {
+        favoriteDrag_.moved = true;
+        SetScrollOffset(scrollOffsetY_ - MulDiv(delta, Dips(88), WHEEL_DELTA));
+        UpdateFavoriteDrag(favoriteDrag_.cursor, GetTickCount64());
+        return;
+    }
+    CancelFavoriteDrag();
+    if (currentPage_ == Page::Tool && currentTool_ == ToolKind::Security)
+    {
+        securityPage_.Scroll(delta, SmoothScrolling());
+        return;
+    }
+    if (toolHelpTool_ != ToolKind::None)
+    {
+        return;
+    }
+
     POINT clientPoint = screenPoint;
     ScreenToClient(hwnd_, &clientPoint);
     const bool zoomPreviewHovered =
@@ -24774,7 +22300,7 @@ void ToolkitApp::OnMouseWheel(int delta, POINT screenPoint)
         settingsSection_ == SettingsSection::Appearance &&
         appSettings_.appearance.backgroundType == BackgroundType::CustomImage &&
         appearanceSourceBitmap_ &&
-        IsPointInRect(settingsAppearancePreviewCanvasRect_, clientPoint);
+        (canvasPinned_ || clientPoint.y>=studioBodyTop_) && IsPointInRect(settingsAppearancePreviewCanvasRect_, clientPoint);
     if (zoomPreviewHovered)
     {
         const int currentZoom = appSettings_.appearance.imageZoom;
@@ -24793,26 +22319,11 @@ void ToolkitApp::OnMouseWheel(int delta, POINT screenPoint)
             const int newZoom = std::clamp(currentZoom + steps * 10, 25, 300);
             if (newZoom != currentZoom)
             {
+                if(!beforeDraft_) beforeDraft_=CurrentLook();
+                draftWallpaper_=true;
                 appSettings_.appearance.imageZoom = newZoom;
-                appearancePreviewBackgroundCacheDirty_ = true;
-
-                const int trackWidth = std::max(
-                    1L,
-                    settingsAppearanceImageZoomTrackRect_.right -
-                        settingsAppearanceImageZoomTrackRect_.left);
-                const int thumbCenter = settingsAppearanceImageZoomTrackRect_.left +
-                    MulDiv(newZoom - 25, trackWidth, 275);
-                settingsAppearanceImageZoomThumbRect_ = {
-                    thumbCenter - Dips(8),
-                    settingsAppearanceImageZoomTrackRect_.top - Dips(6),
-                    thumbCenter + Dips(8),
-                    settingsAppearanceImageZoomTrackRect_.bottom + Dips(6)
-                };
-
-                KillTimer(hwnd_, kAppearanceApplyTimerId);
-                SetTimer(hwnd_, kAppearanceApplyTimerId, kAppearanceApplyDelayMs, nullptr);
-                RECT repaint = PaddedRect(settingsAppearanceBackgroundSectionRect_, Dips(4));
-                InvalidateRect(hwnd_, &repaint, FALSE);
+                DraftLook();
+                SetTimer(hwnd_,kAppearanceApplyTimerId,kAppearanceApplyDelayMs,nullptr);
                 return;
             }
         }
@@ -25143,6 +22654,7 @@ void ToolkitApp::ShowMacroOverlay()
         0,
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    RegisterMacroHotkeys();
     InvalidateMacroOverlay();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -25164,6 +22676,7 @@ void ToolkitApp::HideMacroOverlay()
     {
         ShowWindow(macroOverlayWindow_, SW_HIDE);
     }
+    RegisterMacroHotkeys();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -25206,23 +22719,37 @@ void ToolkitApp::InvalidateMacroOverlay()
     }
 }
 
+rex::MacroShortcuts ToolkitApp::CurrentMacroShortcuts() const
+{
+    if (!hwnd_ || !automationInputsEnabled_ || awaitingMacroRecordHotkey_ ||
+        awaitingMacroPlayHotkey_ || awaitingMacroStopHotkey_)
+    {
+        return {};
+    }
+    return rex::ActiveMacroShortcuts(
+        currentPage_ == Page::Tool && currentTool_ == ToolKind::MacroRecorder,
+        minimizedToTray_, macroOverlayWindow_ && IsWindowVisible(macroOverlayWindow_),
+        macroRecorderService_.IsRecording(), macroPlaybackService_.IsPlaying());
+}
+
 void ToolkitApp::RegisterMacroHotkeys()
 {
-    if (!hwnd_ || !automationInputsEnabled_)
+    UnregisterMacroHotkeys();
+    const auto keys = CurrentMacroShortcuts();
+    if (!keys.record && !keys.play && !keys.stop)
     {
-        if (hwnd_)
-        {
-            macroHotkeyService_.UnregisterAll(hwnd_);
-        }
+        if (!awaitingMacroRecordHotkey_ && !awaitingMacroPlayHotkey_ && !awaitingMacroStopHotkey_)
+            macroRecorderArmed_ = false;
         return;
     }
 
-    macroHotkeyService_.UnregisterAll(hwnd_);
-
     std::wstring errorMessage;
-    bool ok = macroHotkeyService_.Register(hwnd_, kMacroRecordHotkeyId, macroRecordHotkey_, errorMessage);
-    ok = macroHotkeyService_.Register(hwnd_, kMacroPlayHotkeyId, macroPlayHotkey_, errorMessage) && ok;
-    if (macroRecorderService_.IsRecording() || macroPlaybackService_.IsPlaying())
+    bool ok = true;
+    if (keys.record)
+        ok = macroHotkeyService_.Register(hwnd_, kMacroRecordHotkeyId, macroRecordHotkey_, errorMessage);
+    if (keys.play)
+        ok = macroHotkeyService_.Register(hwnd_, kMacroPlayHotkeyId, macroPlayHotkey_, errorMessage) && ok;
+    if (keys.stop)
     {
         ok = macroHotkeyService_.Register(hwnd_, kMacroStopHotkeyId, macroStopHotkey_, errorMessage) && ok;
     }
@@ -25277,7 +22804,9 @@ void ToolkitApp::CancelMacroHotkeyBinding()
 
 void ToolkitApp::HandleMacroHotkey(int id)
 {
-    if (id == kMacroStopHotkeyId)
+    // WM_HOTKEY may have been queued just before the controls closed.
+    const auto keys = CurrentMacroShortcuts();
+    if (id == kMacroStopHotkeyId && keys.stop)
     {
         if (macroPlaybackService_.IsPlaying())
         {
@@ -25290,7 +22819,7 @@ void ToolkitApp::HandleMacroHotkey(int id)
         return;
     }
 
-    if (id == kMacroRecordHotkeyId)
+    if (id == kMacroRecordHotkeyId && keys.record)
     {
         if (macroRecorderService_.IsRecording())
         {
@@ -25309,7 +22838,7 @@ void ToolkitApp::HandleMacroHotkey(int id)
         return;
     }
 
-    if (id == kMacroPlayHotkeyId)
+    if (id == kMacroPlayHotkeyId && keys.play)
     {
         StartMacroPlayback();
     }
@@ -25552,7 +23081,7 @@ void ToolkitApp::ImportMacro()
     OPENFILENAMEW openFileName {};
     openFileName.lStructSize = sizeof(openFileName);
     openFileName.hwndOwner = hwnd_;
-    openFileName.lpstrFilter = L"Rex macro (*.rexmacro)\0*.rexmacro\0JSON macro (*.json)\0*.json\0All files (*.*)\0*.*\0";
+    openFileName.lpstrFilter = L"Rex's Toolkit macro (*.rexmacro)\0*.rexmacro\0JSON macro (*.json)\0*.json\0All files (*.*)\0*.*\0";
     openFileName.lpstrFile = path;
     openFileName.nMaxFile = static_cast<DWORD>(std::size(path));
     openFileName.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -25607,7 +23136,7 @@ void ToolkitApp::ExportSelectedMacro()
     OPENFILENAMEW saveFileName {};
     saveFileName.lStructSize = sizeof(saveFileName);
     saveFileName.hwndOwner = hwnd_;
-    saveFileName.lpstrFilter = L"Rex macro (*.rexmacro)\0*.rexmacro\0JSON macro (*.json)\0*.json\0";
+    saveFileName.lpstrFilter = L"Rex's Toolkit macro (*.rexmacro)\0*.rexmacro\0JSON macro (*.json)\0*.json\0";
     saveFileName.lpstrFile = path.data();
     saveFileName.nMaxFile = static_cast<DWORD>(path.size());
     saveFileName.lpstrDefExt = L"rexmacro";
@@ -27437,7 +24966,7 @@ void ToolkitApp::CreateReminderControls()
     }
     if (reminderTimeEdit_)
     {
-        SendMessageW(reminderTimeEdit_, EM_SETLIMITTEXT, 5, 0);
+        SendMessageW(reminderTimeEdit_, EM_SETLIMITTEXT, 8, 0);
     }
 
     if (reminderDateEdit_)
@@ -27448,7 +24977,7 @@ void ToolkitApp::CreateReminderControls()
     if (reminderTimeEdit_)
     {
         SendMessageW(reminderTimeEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"9:00"));
-        SendMessageW(reminderTimeEdit_, EM_SETLIMITTEXT, 5, 0);
+        SendMessageW(reminderTimeEdit_, EM_SETLIMITTEXT, 8, 0);
     }
     if (reminderCategoryEdit_)
     {
@@ -27665,7 +25194,10 @@ void ToolkitApp::SaveReminderFromForm()
     auto parsedDue = now;
     bool parsedAllDay = allDay;
     std::optional<std::chrono::system_clock::time_point> dueAt;
-    if (ReminderService::TryParseNaturalDue(title, now, parsedDue, parsedAllDay))
+    const bool titleChanged = !editingReminder_ || selectedReminderIndex_ < 0 ||
+        selectedReminderIndex_ >= static_cast<int>(reminderList_.reminders.size()) ||
+        title != reminderList_.reminders[static_cast<size_t>(selectedReminderIndex_)].title;
+    if (titleChanged && ReminderService::TryParseNaturalDue(title, now, parsedDue, parsedAllDay))
     {
         dueAt = parsedDue;
         allDay = parsedAllDay;
@@ -27701,6 +25233,7 @@ void ToolkitApp::SaveReminderFromForm()
         reminder.alertBeforeMinutesList = alertMinutesList;
         reminder.updatedAt = ReminderService::FormatLocalIso(now);
         reminder.completedAt.clear();
+        reminder.snoozedUntil.clear();
         reminder.dismissedBannerUntil.clear();
         reminderStatusMessage_ = *dueAt < now ? L"Reminder saved. It is currently overdue." : L"Reminder saved.";
     }
@@ -27800,51 +25333,6 @@ void ToolkitApp::SnoozeReminderAlert(int minutes)
     }
 }
 
-void ToolkitApp::DismissReminderBanner()
-{
-    const int index = FindReminderIndexById(reminderAlert_.reminderId);
-    if (index >= 0)
-    {
-        const auto now = ReminderService::Now();
-        auto dismissUntil = now + std::chrono::minutes(15);
-        Reminder& reminder = reminderList_.reminders[static_cast<size_t>(index)];
-        const ReminderStatus status = ReminderScheduler::StatusFor(reminder, now);
-        if (status == ReminderStatus::DueSoon)
-        {
-            if (const auto dueAt = ReminderService::ParseLocalIso(reminder.dueAt);
-                dueAt && *dueAt > now)
-            {
-                dismissUntil = *dueAt;
-                std::vector<int> alertMinutes = reminder.alertBeforeMinutesList.empty()
-                    ? std::vector<int> { reminder.alertBeforeMinutes }
-                    : reminder.alertBeforeMinutesList;
-                for (int& value : alertMinutes)
-                {
-                    value = std::max(0, value);
-                }
-                std::sort(alertMinutes.begin(), alertMinutes.end());
-                alertMinutes.erase(std::unique(alertMinutes.begin(), alertMinutes.end()), alertMinutes.end());
-                for (int minutes : alertMinutes)
-                {
-                    const auto nextAlertAt = *dueAt - std::chrono::minutes(minutes);
-                    if (nextAlertAt > now && nextAlertAt < dismissUntil)
-                    {
-                        dismissUntil = nextAlertAt;
-                    }
-                }
-            }
-        }
-        reminderService_.DismissBanner(
-            reminder,
-            dismissUntil);
-        reminderStatusMessage_ = status == ReminderStatus::DueSoon
-            ? L"Early reminder hidden. It will return at the next alert time."
-            : L"Reminder banner hidden for 15 minutes.";
-        SaveRemindersData();
-        UpdateReminderBanner();
-    }
-}
-
 void ToolkitApp::ViewReminderFromBanner()
 {
     const int index = FindReminderIndexById(reminderAlert_.reminderId);
@@ -27870,15 +25358,24 @@ void ToolkitApp::UpdateReminderBanner()
         reminderNotificationsArmed_ = true;
     }
 
-    if (previousAlert.hasValue != reminderAlert_.hasValue ||
+    const bool layoutChanged = previousAlert.hasValue != reminderAlert_.hasValue;
+    if (layoutChanged ||
         previousAlert.reminderId != reminderAlert_.reminderId ||
         previousAlert.message != reminderAlert_.message ||
+        previousAlert.subtext != reminderAlert_.subtext ||
         previousAlert.severity != reminderAlert_.severity)
     {
         if (hwnd_)
         {
-            RecalculateLayout();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            if (layoutChanged)
+            {
+                RecalculateLayout();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            else
+            {
+                InvalidateRect(hwnd_, &reminderBannerRect_, FALSE);
+            }
         }
     }
 }
@@ -27897,28 +25394,28 @@ void ToolkitApp::HandleReminderDueNowNotification()
     }
 
     const Reminder& reminder = reminderList_.reminders[static_cast<size_t>(index)];
-    const std::wstring notificationKey = reminder.id + L"|" + reminder.dueAt;
+    const std::wstring notificationKey = reminder.id + L"|" + reminder.dueAt + L"|" + reminder.snoozedUntil;
     if (notificationKey.empty() || notificationKey == lastReminderNotificationKey_)
     {
         return;
     }
 
     lastReminderNotificationKey_ = notificationKey;
-    PlayReminderNotificationSound();
-    BringReminderWindowToFront();
+    Notify(Source::Reminders);
 }
 
 bool ToolkitApp::ShouldShowUpdateNotification(const UpdateCheckResult& result) const
 {
     return result.status == UpdateCheckStatus::UpdateAvailable &&
+        appSettings_.global.updates &&
         !result.latestVersion.empty() &&
-        CurrentEpochSeconds() >= appSettings_.updateNotificationDismissedUntil;
+        !appSettings_.updateDismissal.Suppresses(result.latestVersion, CurrentEpochSeconds());
 }
 
 void ToolkitApp::DismissUpdateNotification()
 {
     updateNotificationVisible_ = false;
-    appSettings_.updateNotificationDismissedUntil = CurrentEpochSeconds() + (3LL * 24LL * 60LL * 60LL);
+    appSettings_.updateDismissal.Dismiss(updateResult_.latestVersion, CurrentEpochSeconds());
     SaveAppSettings();
     RecalculateLayout();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -29690,7 +27187,12 @@ std::optional<std::filesystem::path> ToolkitApp::PromptForSingleConverterOutputP
 {
     const std::wstring extension = SupportedFormatRegistry::ExtensionFor(conversionOptions_.outputFormat);
     const std::wstring defaultName = job.inputPath.stem().wstring() + extension;
-    const std::filesystem::path defaultPath = !appSettings_.defaultOutputFolder.empty() && std::filesystem::exists(appSettings_.defaultOutputFolder)
+    if (!appSettings_.defaultOutputFolder.empty() && !rex::settings::Writable(appSettings_.defaultOutputFolder))
+    {
+        SettingsError(hwnd_,L"Your default output folder is unavailable. Choose a writable folder in Data & Storage.");
+        return std::nullopt;
+    }
+    const std::filesystem::path defaultPath = !appSettings_.defaultOutputFolder.empty()
         ? appSettings_.defaultOutputFolder / defaultName
         : job.inputPath.has_parent_path()
         ? job.inputPath.parent_path() / defaultName
@@ -29902,11 +27404,7 @@ void ToolkitApp::BrowseMediaOutputFolder()
     wchar_t path[MAX_PATH] {};
     if (SHGetPathFromIDListW(itemList, path))
     {
-        mediaDownloadOptions_.outputFolder = path;
-        appSettings_.defaultOutputFolder = path;
-        mediaDownloadJob_.outputFolder = mediaDownloadOptions_.outputFolder;
-        mediaStatusText_ = L"Save location selected.";
-        SaveAppSettings();
+        ChangeOutputFolder(path);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -29935,26 +27433,20 @@ void ToolkitApp::BrowseDefaultOutputFolder()
     wchar_t path[MAX_PATH] {};
     if (SHGetPathFromIDListW(itemList, path))
     {
-        appSettings_.defaultOutputFolder = path;
-        mediaDownloadOptions_.outputFolder = appSettings_.defaultOutputFolder;
-        mediaDownloadJob_.outputFolder = mediaDownloadOptions_.outputFolder;
-        SaveAppSettings();
-        SaveMediaDownloadSettings();
-        UpdateMediaEditorPage();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        ChangeOutputFolder(path);
     }
 
     CoTaskMemFree(itemList);
 }
 
-void ToolkitApp::AnalyzeMediaUrl()
+void ToolkitApp::AnalyzeMediaUrl(bool authenticationRetry)
 {
     if (mediaAnalyzing_ || mediaMusicAnalyzing_ || mediaDownloading_)
     {
         return;
     }
 
-    const std::wstring url = GetWindowTextString(mediaUrlEdit_);
+    std::wstring url = GetWindowTextString(mediaUrlEdit_);
     if (!SupportedPlatformRegistry::IsSupportedUrl(url))
     {
         mediaDownloadJob_.status = MediaDownloadStatus::Failed;
@@ -29987,20 +27479,31 @@ void ToolkitApp::AnalyzeMediaUrl()
     FinishMediaThread();
     mediaCancelRequested_ = false;
     mediaAnalyzing_ = true;
+    // Upgrade supported HTTP links before any session can be approved for them.
+    if (_wcsnicmp(url.c_str(), L"http://", 7) == 0)
+    {
+        url = L"https://" + url.substr(7);
+        SetWindowTextW(mediaUrlEdit_, url.c_str());
+    }
+    const MediaAuthentication authentication = authenticationRetry && mediaDownloadJob_.authentication.AppliesTo(url)
+        ? mediaDownloadJob_.authentication : MediaAuthentication {};
     mediaDownloadJob_ = {};
+    mediaDownloadJob_.authentication = authentication;
     mediaDownloadJob_.url = url;
     mediaDownloadJob_.platform = SupportedPlatformRegistry::DetectPlatform(url);
     mediaDownloadJob_.status = MediaDownloadStatus::Analyzing;
-    mediaStatusText_ = L"Analyzing...";
+    mediaStatusText_ = authentication.cookieExportFallbackChecked && !authentication.cookiesFile.empty()
+        ? L"Retrying with a cookie export from Downloads..." : L"Analyzing...";
     UpdateMediaDownloaderControls();
     InvalidateRect(hwnd_, nullptr, FALSE);
 
     HWND hwnd = hwnd_;
     mediaThread_ = std::thread(
-        [this, hwnd, url]()
+        [this, hwnd, url, authentication]()
         {
             std::wstring errorMessage;
-            auto job = mediaDownloadService_.Analyze(url, mediaCancelRequested_, errorMessage);
+            MediaAuthenticationError authenticationError = MediaAuthenticationError::None;
+            auto job = mediaDownloadService_.Analyze(url, mediaCancelRequested_, errorMessage, authentication, authenticationError);
             MediaDownloadJob resultJob;
             if (job)
             {
@@ -30009,6 +27512,8 @@ void ToolkitApp::AnalyzeMediaUrl()
             else
             {
                 resultJob.url = url;
+                resultJob.authentication = authentication;
+                resultJob.authenticationError = authenticationError;
                 resultJob.platform = SupportedPlatformRegistry::DetectPlatform(url);
                 resultJob.status = mediaCancelRequested_.load() ? MediaDownloadStatus::Cancelled : MediaDownloadStatus::Failed;
                 resultJob.errorMessage = errorMessage.empty() ? L"Metadata unavailable." : errorMessage;
@@ -30018,6 +27523,49 @@ void ToolkitApp::AnalyzeMediaUrl()
             PostMessageW(hwnd, kMediaJobUpdateMessage, 0, reinterpret_cast<LPARAM>(heapJob));
             PostMessageW(hwnd, kMediaFinishedMessage, 0, 0);
         });
+}
+
+void ToolkitApp::MaybeRetryMediaAuthentication(bool wasAnalyzing, bool wasDownloading)
+{
+    if ((!wasAnalyzing && !wasDownloading) || mediaDownloadJob_.status != MediaDownloadStatus::Failed ||
+        mediaDownloadJob_.url != GetWindowTextString(mediaUrlEdit_) ||
+        !ShouldOfferMediaAuthentication(mediaDownloadJob_.authenticationError, mediaDownloadJob_.url,
+            mediaDownloadJob_.authentication, mediaCancelRequested_.load()))
+    {
+        return;
+    }
+
+    const std::wstring url = mediaDownloadJob_.url;
+    std::optional<MediaAuthentication> authentication;
+    if (TryUseMediaCookieExport(mediaDownloadJob_.authentication, mediaDownloadJob_.authenticationError))
+        authentication = mediaDownloadJob_.authentication;
+    else
+        authentication = ShowMediaAuthenticationDialog(hwnd_, instance_, url, ComponentPalette(),
+            mediaDownloadJob_.authentication, mediaDownloadJob_.authenticationError);
+    if (!IsWindow(hwnd_) || url != GetWindowTextString(mediaUrlEdit_) || mediaCancelRequested_.load()) return;
+    if (!authentication)
+    {
+        mediaDownloadJob_.status = MediaDownloadStatus::Cancelled;
+        mediaDownloadJob_.authenticationError = MediaAuthenticationError::None;
+        mediaDownloadJob_.errorMessage = L"Sign-in skipped. Analyze again when you want to retry this video.";
+        mediaStatusText_ = mediaDownloadJob_.errorMessage;
+        UpdateMediaDownloaderControls();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    mediaDownloadJob_.authentication = *authentication;
+    mediaDownloadJob_.authenticationError = MediaAuthenticationError::None;
+    mediaDownloadJob_.errorMessage.clear();
+    if (wasAnalyzing)
+    {
+        AnalyzeMediaUrl(true);
+    }
+    else
+    {
+        mediaDownloadJob_.status = MediaDownloadStatus::Ready;
+        StartMediaDownload();
+    }
 }
 
 void ToolkitApp::StartMediaMusicAnalysis()
@@ -30076,6 +27624,13 @@ void ToolkitApp::StartMediaMusicAnalysis()
 
 void ToolkitApp::StartMediaDownload()
 {
+    if (!mediaDownloading_ && !mediaAnalyzing_ && !mediaMusicAnalyzing_ &&
+        !rex::settings::Writable(mediaDownloadOptions_.outputFolder))
+    {
+        mediaStatusText_ = L"The destination is unavailable or read-only. Choose a writable download folder.";
+        InvalidateRect(hwnd_,nullptr,FALSE);
+        return;
+    }
     if (!CanStartMediaDownload())
     {
         if (mediaStatusText_.empty())
@@ -30120,7 +27675,8 @@ void ToolkitApp::StartMediaDownload()
     }
 
     mediaDownloadJob_ = job;
-    mediaStatusText_ = L"Downloading...";
+    mediaStatusText_ = job.authentication.cookieExportFallbackChecked && !job.authentication.cookiesFile.empty()
+        ? L"Downloading with a cookie export from Downloads..." : L"Downloading...";
     UpdateMediaDownloaderControls();
     InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -30243,8 +27799,22 @@ void ToolkitApp::ApplyMediaJobUpdate(const MediaDownloadJob& job)
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void ToolkitApp::CheckWhatsNew()
+{
+    if (!whatsNewPending_ || minimizedToTray_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    // Restoration and resizing can both post this message during the modal loop.
+    whatsNewPending_ = false;
+    if (!rex::updates::ShowWhatsNew(hwnd_, instance_, ComponentPalette(), appSettings_.lastSeenVersion, APP_VERSION))
+        return; // Retry on the next launch if Windows couldn't create the dialog.
+    appSettings_.lastSeenVersion = APP_VERSION;
+    SaveAppSettings();
+}
+
 void ToolkitApp::StartUpdateCheck(bool silent)
 {
+    KillTimer(hwnd_, kUpdateRetryTimerId);
+    updateRetryScheduled_ = false;
+    if (!silent) updateCheckRetry_.Reset();
     if (updateChecking_)
     {
         if (!silent && updateCheckSilent_)
@@ -30255,7 +27825,7 @@ void ToolkitApp::StartUpdateCheck(bool silent)
         return;
     }
 
-    if (updateInstalling_)
+    if (pendingUpdate_)
     {
         return;
     }
@@ -30268,6 +27838,7 @@ void ToolkitApp::StartUpdateCheck(bool silent)
         hasUpdateResult_ = false;
         updateResult_ = {};
         updateNotificationVisible_ = false;
+        RecalculateLayout();
     }
     updateResult_.currentVersion = APP_VERSION;
     updateInstallStatus_.clear();
@@ -30281,8 +27852,9 @@ void ToolkitApp::StartUpdateCheck(bool silent)
         [this, hwnd]()
         {
             UpdateCheckResult result = updateChecker_.CheckForUpdates(APP_VERSION, UPDATE_MANIFEST_URL);
-            auto* heapResult = new UpdateCheckResult(std::move(result));
-            PostMessageW(hwnd, kUpdateCheckFinishedMessage, 0, reinterpret_cast<LPARAM>(heapResult));
+            auto heapResult = std::make_unique<UpdateCheckResult>(std::move(result));
+            if (PostMessageW(hwnd, kUpdateCheckFinishedMessage, 0, reinterpret_cast<LPARAM>(heapResult.get())))
+                heapResult.release();
         });
 }
 
@@ -30296,19 +27868,27 @@ void ToolkitApp::FinishUpdateThread()
 
 void ToolkitApp::ApplyUpdateCheckResult(const UpdateCheckResult& result)
 {
+    const auto delay = updateCheckRetry_.NextDelayMs(result.status);
+    updateRetryScheduled_ = appSettings_.global.automatic && delay && SetTimer(hwnd_, kUpdateRetryTimerId, delay, nullptr) != 0;
     const bool wasSilent = updateCheckSilent_;
     const bool wasNotificationVisible = updateNotificationVisible_;
     updateCheckSilent_ = false;
     updateResult_ = result;
     updateChecking_ = false;
     updateInstallStatus_.clear();
-    hasUpdateResult_ = !wasSilent || result.status == UpdateCheckStatus::UpdateAvailable;
+    hasUpdateResult_ = true;
+    if (result.status == UpdateCheckStatus::UpToDate || result.status == UpdateCheckStatus::UpdateAvailable)
+    {
+        appSettings_.global.checked = CurrentEpochSeconds();
+        SaveAppSettings();
+    }
     if (result.status != UpdateCheckStatus::UpdateAvailable || !wasSilent)
     {
         updateNotificationVisible_ = false;
     }
     if (wasSilent && ShouldShowUpdateNotification(result))
     {
+        Notify(Source::Updates);
         updateNotificationVisible_ = true;
     }
     if (wasNotificationVisible != updateNotificationVisible_)
@@ -30317,207 +27897,167 @@ void ToolkitApp::ApplyUpdateCheckResult(const UpdateCheckResult& result)
     }
 }
 
-void ToolkitApp::StartUpdateInstall()
+const wchar_t* ToolkitApp::UpdateRestartBlocker() const
 {
-    if (updateInstalling_ ||
-        !hasUpdateResult_ ||
-        updateResult_.status != UpdateCheckStatus::UpdateAvailable)
+    if (fileConverterConverting_) return L"Wait for File Converter to finish.";
+    if (mediaDownloading_ || mediaAnalyzing_ || mediaMusicAnalyzing_) return L"Wait for the media downloader to finish.";
+    if (videoCompressorAnalyzing_ || videoCompressorCompressing_) return L"Wait for Video Compressor to finish.";
+    if (mediaEditorPage_.IsBusy()) return L"Wait for the media editor to finish.";
+    if (smartTransferConnecting_ || smartTransferDownloading_ || smartTransferWebRtcBusy_)
+        return L"Wait for the file transfer to finish.";
+    if (smartTransferHosting_) return L"Stop hosting in Smart File Transfer first.";
+    if (smartTransferWebRtcReceiverActive_ && smartTransferWebRtcSnapshot_.status == SmartTransferWebRtcStatus::Pairing)
+        return L"Finish pairing in Smart File Transfer first.";
+    if (macroRecorderService_.IsRecording() || macroPlaybackService_.IsPlaying()) return L"Stop recording or playing the macro first.";
+    if (macroHasPendingRecording_) return L"Save or discard the recorded macro first.";
+    if (autoClicker_.running) return L"Stop Auto Clicker first.";
+    if (animeImporting_ || animeRefreshing_ || animeSearching_) return L"Wait for Anime Tracker to finish.";
+    if (equalizerPage_.IsBusy()) return L"Wait for Equalizer to finish.";
+    if (securityPage_.SetupInProgress()) return L"Wait for Security Center setup to finish.";
+    return nullptr;
+}
+
+const wchar_t* ToolkitApp::UpdateButtonLabel() const
+{
+    if (!pendingUpdate_) return L"Download";
+    if (updateReady_) return L"Restart now";
+    return pendingUpdate_->progress.Cancelled() ? L"Cancelling..." : L"Cancel";
+}
+
+void ToolkitApp::HandleUpdateAction()
+{
+    if (updateReady_)
     {
+        if (mediaEditorPage_.HasOpenProject() && !SettingsConfirm(hwnd_,L"Restarting closes the open editor project. Have you saved your work?")) return;
+        RestartForUpdate();
         return;
     }
-
-    const std::wstring downloadUrl = ResolveUpdatePackageUrl();
-    if (!UpdateChecker::IsSafeHttpUrl(downloadUrl))
+    if (pendingUpdate_)
     {
-        updateInstallStatus_ = L"Could not download the update. The download URL is not valid.";
+        CancelUpdate();
+        return;
+    }
+    if (updateChecking_ || !hasUpdateResult_ || updateResult_.status != UpdateCheckStatus::UpdateAvailable)
+        return;
+
+    if (CurrentEpochSeconds()-appSettings_.global.checked >= 86400 || appSettings_.global.checked>CurrentEpochSeconds())
+    {
+        StartUpdateCheck();
+        return;
+    }
+    if (!SettingsConfirm(hwnd_, L"Download version "+updateResult_.latestVersion+L" ("+
+        VideoCompressionService::FormatBytes(updateResult_.publishedBytes)+
+        L") from GitHub?\n\nThe release and manifest share a GitHub account. Unsigned builds have no independently verified publisher. Continue only if you trust this project's release.")) return;
+
+    FinishUpdateThread();
+    pendingUpdate_ = std::make_unique<rex::updates::PreparedUpdate>();
+    updateNotificationVisible_ = true;
+    updateProgress_ = 0;
+    RecalculateLayout();
+    RefreshUpdateProgress();
+    SetTimer(hwnd_, kUpdateProgressTimerId, 125, nullptr);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    updateThread_ = std::thread(
+        [hwnd = hwnd_, job = pendingUpdate_.get(), release = updateResult_, exe = AppExecutablePath()]()
+        {
+            job->Prepare(release, exe);
+            PostMessageW(hwnd, kUpdateInstallFinishedMessage, 0, 0);
+        });
+}
+
+void ToolkitApp::RefreshUpdateProgress()
+{
+    if (!pendingUpdate_) return;
+    const auto& progress = pendingUpdate_->progress;
+    const auto received = progress.received.load();
+    const auto total = progress.total.load();
+    const auto* blocker = UpdateRestartBlocker();
+
+    std::wstring text;
+    if (progress.Cancelled()) text = L"Cancelling update...";
+    else if (updateReady_)
+        text = blocker ? blocker : mediaEditorPage_.HasOpenProject()
+            ? L"Save your editor project before restarting." : L"Restart Rex's Toolkit to install the verified update.";
+    else if (progress.verifying)
+    {
+        updateProgress_ = 1;
+        text = L"Verifying the download and backing up files...";
+    }
+    else if (!received && !total) text = L"Connecting to the release server...";
+    else
+    {
+        text = VideoCompressionService::FormatBytes(received);
+        if (total)
+        {
+            updateProgress_ = static_cast<double>(received) / total;
+            text = std::to_wstring(received * 100 / total) + L"%   " + text +
+                L" of " + VideoCompressionService::FormatBytes(total);
+        }
+        else text += L" downloaded";
+    }
+    if (text != updateInstallStatus_)
+    {
+        updateInstallStatus_ = std::move(text);
+        if (currentPage_ == Page::Settings && settingsSection_ == SettingsSection::Updates)
+            InvalidateRect(hwnd_, &contentRect_, FALSE);
+        if (updateNotificationVisible_ && !reminderAlert_.hasValue)
+            InvalidateRect(hwnd_, &reminderBannerRect_, FALSE);
+    }
+}
+
+void ToolkitApp::CancelUpdate()
+{
+    if (!pendingUpdate_) return;
+    pendingUpdate_->progress.Cancel();
+    if (updateReady_) FinishUpdatePreparation();
+    else RefreshUpdateProgress();
+}
+
+void ToolkitApp::FinishUpdatePreparation()
+{
+    if (!pendingUpdate_) return;
+    FinishUpdateThread();
+    const bool cancelled = pendingUpdate_->progress.Cancelled();
+    if (!cancelled && pendingUpdate_->error.empty())
+    {
+        RefreshUpdateProgress();
+        updateReady_ = true;
+        RefreshUpdateProgress();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
 
-    FinishUpdateThread();
-    updateInstalling_ = true;
-    updateInstallStatus_ = L"Downloading update...";
+    KillTimer(hwnd_, kUpdateProgressTimerId);
+    updateInstallStatus_ = cancelled ? L"Update cancelled." : pendingUpdate_->error;
+    pendingUpdate_.reset();
+    updateReady_ = false;
+    updateProgress_ = 0;
     InvalidateRect(hwnd_, nullptr, FALSE);
-
-    HWND hwnd = hwnd_;
-    updateThread_ = std::thread(
-        [this, hwnd, downloadUrl]()
-        {
-            auto* result = new UpdateInstallResult();
-            std::filesystem::path packagePath;
-            std::wstring errorMessage;
-
-            if (!DownloadUpdatePackage(downloadUrl, packagePath, errorMessage))
-            {
-                result->success = false;
-                result->message = errorMessage.empty()
-                    ? L"Could not download the update."
-                    : errorMessage;
-            }
-            else if (!CreateAndLaunchUpdateInstaller(packagePath, errorMessage))
-            {
-                result->success = false;
-                result->message = errorMessage.empty()
-                    ? L"Could not start the update installer."
-                    : errorMessage;
-            }
-            else
-            {
-                result->success = true;
-                result->message = L"Installing update. Rex's Toolkit will restart.";
-            }
-
-            PostMessageW(hwnd, kUpdateInstallFinishedMessage, 0, reinterpret_cast<LPARAM>(result));
-        });
+    if (!cancelled)
+        MessageBoxW(hwnd_, (updateInstallStatus_ + L"\n\nYour current installation is unchanged. Try again from Settings > Updates.").c_str(),
+            L"Rex's Toolkit update failed", MB_OK | MB_ICONERROR);
 }
 
-std::wstring ToolkitApp::ResolveUpdatePackageUrl() const
+void ToolkitApp::RestartForUpdate()
 {
-    std::wstring downloadUrl = updateResult_.downloadUrl;
-    std::wstring lowerUrl = downloadUrl;
-    std::transform(lowerUrl.begin(), lowerUrl.end(), lowerUrl.begin(), [](wchar_t ch)
+    // Recheck on the UI thread immediately before handoff, even after an idle download.
+    if (!updateReady_ || !pendingUpdate_) return;
+    if (UpdateRestartBlocker())
     {
-        return static_cast<wchar_t>(towlower(ch));
-    });
-
-    if (lowerUrl.find(L".zip") != std::wstring::npos)
-    {
-        return downloadUrl;
+        RefreshUpdateProgress();
+        return;
     }
-
-    if (!updateResult_.latestVersion.empty())
+    if (!pendingUpdate_->Commit())
     {
-        return L"https://github.com/Rexarater/rex-toolkit/releases/download/v" +
-            updateResult_.latestVersion +
-            L"/RexsToolkit_v" +
-            updateResult_.latestVersion +
-            L".zip";
+        pendingUpdate_->error = L"The installer stopped responding.";
+        FinishUpdatePreparation();
+        return;
     }
-
-    return downloadUrl;
-}
-
-bool ToolkitApp::DownloadUpdatePackage(
-    const std::wstring& downloadUrl,
-    std::filesystem::path& packagePath,
-    std::wstring& errorMessage) const
-{
-    wchar_t tempPathBuffer[MAX_PATH] {};
-    const DWORD tempPathLength = GetTempPathW(static_cast<DWORD>(std::size(tempPathBuffer)), tempPathBuffer);
-    if (tempPathLength == 0 || tempPathLength >= std::size(tempPathBuffer))
-    {
-        errorMessage = L"Could not download the update. Windows did not provide a temporary folder.";
-        return false;
-    }
-
-    const std::filesystem::path tempRoot =
-        std::filesystem::path(tempPathBuffer) / (L"RexToolkitUpdate_" + std::to_wstring(GetCurrentProcessId()));
-
-    std::error_code fileError;
-    std::filesystem::remove_all(tempRoot, fileError);
-    fileError.clear();
-    std::filesystem::create_directories(tempRoot, fileError);
-    if (fileError)
-    {
-        errorMessage = L"Could not create the update staging folder.";
-        return false;
-    }
-
-    packagePath = tempRoot / L"RexsToolkitUpdate.zip";
-
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool shouldUninitializeCom = SUCCEEDED(comResult);
-    const HRESULT downloadResult = URLDownloadToFileW(nullptr, downloadUrl.c_str(), packagePath.wstring().c_str(), 0, nullptr);
-    if (shouldUninitializeCom)
-    {
-        CoUninitialize();
-    }
-
-    if (FAILED(downloadResult))
-    {
-        errorMessage = L"Could not download the update. " + HResultMessage(downloadResult);
-        return false;
-    }
-
-    fileError.clear();
-    const auto packageSize = std::filesystem::file_size(packagePath, fileError);
-    if (fileError || packageSize == 0)
-    {
-        errorMessage = L"Could not download the update. The update package was empty.";
-        return false;
-    }
-
-    return true;
-}
-
-bool ToolkitApp::CreateAndLaunchUpdateInstaller(
-    const std::filesystem::path& packagePath,
-    std::wstring& errorMessage) const
-{
-    wchar_t executablePathBuffer[MAX_PATH] {};
-    const DWORD executablePathLength = GetModuleFileNameW(nullptr, executablePathBuffer, static_cast<DWORD>(std::size(executablePathBuffer)));
-    if (executablePathLength == 0 || executablePathLength >= std::size(executablePathBuffer))
-    {
-        errorMessage = L"Could not install the update. The app path could not be resolved.";
-        return false;
-    }
-
-    const std::filesystem::path executablePath(executablePathBuffer);
-    const std::filesystem::path appDirectory = executablePath.parent_path();
-    const std::filesystem::path scriptPath = packagePath.parent_path() / L"install_rex_toolkit_update.ps1";
-    const std::filesystem::path logPath = packagePath.parent_path() / L"install_rex_toolkit_update.log";
-
-    std::wofstream script(scriptPath, std::ios::trunc);
-    if (!script)
-    {
-        errorMessage = L"Could not install the update. The installer script could not be created.";
-        return false;
-    }
-
-    script
-        << L"$ErrorActionPreference = 'Stop'\n"
-        << L"$processIdToWait = " << GetCurrentProcessId() << L"\n"
-        << L"$zipPath = " << PowerShellQuote(packagePath.wstring()) << L"\n"
-        << L"$appDir = " << PowerShellQuote(appDirectory.wstring()) << L"\n"
-        << L"$exePath = " << PowerShellQuote(executablePath.wstring()) << L"\n"
-        << L"$logPath = " << PowerShellQuote(logPath.wstring()) << L"\n"
-        << L"$extractDir = Join-Path ([IO.Path]::GetTempPath()) ('RexToolkitUpdateExtract_' + [guid]::NewGuid().ToString('N'))\n"
-        << L"try {\n"
-        << L"    Wait-Process -Id $processIdToWait -ErrorAction SilentlyContinue\n"
-        << L"    if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }\n"
-        << L"    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null\n"
-        << L"    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force\n"
-        << L"    $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'RexToolkit.exe' -File | Select-Object -First 1\n"
-        << L"    if (-not $exe) { throw 'The update package did not contain RexToolkit.exe.' }\n"
-        << L"    $sourceDir = Split-Path -Parent $exe.FullName\n"
-        << L"    Get-ChildItem -LiteralPath $sourceDir -Force | Copy-Item -Destination $appDir -Recurse -Force\n"
-        << L"    Start-Process -FilePath $exePath\n"
-        << L"    Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue\n"
-        << L"    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue\n"
-        << L"} catch {\n"
-        << L"    ('Update failed: ' + $_.Exception.Message) | Out-File -FilePath $logPath -Encoding UTF8 -Append\n"
-        << L"    Start-Process -FilePath $exePath\n"
-        << L"}\n";
-    script.close();
-
-    const std::wstring parameters =
-        L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
-        CommandLineQuote(scriptPath.wstring());
-    HINSTANCE launchResult = ShellExecuteW(
-        hwnd_,
-        L"open",
-        L"powershell.exe",
-        parameters.c_str(),
-        nullptr,
-        SW_HIDE);
-
-    if (reinterpret_cast<INT_PTR>(launchResult) <= 32)
-    {
-        errorMessage = L"Could not install the update. PowerShell could not be started.";
-        return false;
-    }
-
-    return true;
+    pendingUpdate_.reset();
+    updateReady_ = false;
+    forceClose_ = true;
+    DestroyWindow(hwnd_);
 }
 
 void ToolkitApp::ShowVideoCompressionTargetPresetDropdown()
@@ -30725,51 +28265,6 @@ void ToolkitApp::ShowMediaQualityDropdown()
             { true, true, true, true },
             static_cast<int>(mediaDownloadOptions_.mp3Bitrate));
     }
-}
-
-void ToolkitApp::ShowSettingsStartPageDropdown()
-{
-    OpenDropdown(
-        DropdownKind::SettingsStartPage,
-        settingsStartPageButtonRect_,
-        { L"Favorites", L"All Tools" },
-        { static_cast<int>(DefaultStartPage::Favorites), static_cast<int>(DefaultStartPage::AllTools) },
-        { true, true },
-        static_cast<int>(appSettings_.startPage));
-}
-
-void ToolkitApp::ShowSettingsClockFormatDropdown()
-{
-    OpenDropdown(
-        DropdownKind::SettingsClockFormat,
-        settingsClockFormatButtonRect_,
-        { L"MM/DD/YYYY 24-hour", L"MM/DD/YYYY 12-hour", L"YYYY-MM-DD 24-hour", L"Weekday + 12-hour" },
-        {
-            static_cast<int>(ClockFormat::MonthDay24),
-            static_cast<int>(ClockFormat::MonthDay12),
-            static_cast<int>(ClockFormat::Iso24),
-            static_cast<int>(ClockFormat::Friendly12)
-        },
-        { true, true, true, true },
-        static_cast<int>(appSettings_.clockFormat));
-}
-
-void ToolkitApp::ShowSettingsThemeDropdown()
-{
-    OpenDropdown(
-        DropdownKind::SettingsTheme,
-        settingsThemeButtonRect_,
-        { L"Dark", L"Light", L"Midnight", L"Forest", L"Rose", L"High Contrast" },
-        {
-            static_cast<int>(AppTheme::Dark),
-            static_cast<int>(AppTheme::Light),
-            static_cast<int>(AppTheme::Midnight),
-            static_cast<int>(AppTheme::Forest),
-            static_cast<int>(AppTheme::Rose),
-            static_cast<int>(AppTheme::HighContrast)
-        },
-        { true, true, true, true, true, true },
-        static_cast<int>(appSettings_.theme));
 }
 
 void ToolkitApp::UpdateFileConverterSummary()
@@ -31278,7 +28773,8 @@ void ToolkitApp::InstallInputHooks()
     g_activeApp = this;
 
     const bool autoClickerPageActive =
-        currentPage_ == Page::Tool && currentTool_ == ToolKind::AutoClicker;
+        !minimizedToTray_ && currentPage_ == Page::Tool && currentTool_ == ToolKind::AutoClicker &&
+        toolHelpTool_ == ToolKind::None;
     const bool bindingActive = autoClickerPageActive &&
         (awaitingActivationKey_ || awaitingOutputButton_ || awaitingAlternateOutputButton_);
     const bool needsKeyboardHook =
@@ -31341,7 +28837,8 @@ bool ToolkitApp::HandleKeyboardHook(WPARAM message, const KBDLLHOOKSTRUCT& keybo
         return false;
     }
 
-    if (currentPage_ != Page::Tool || currentTool_ != ToolKind::AutoClicker)
+    if (currentPage_ != Page::Tool || currentTool_ != ToolKind::AutoClicker ||
+        toolHelpTool_ != ToolKind::None)
     {
         return false;
     }
@@ -31413,7 +28910,8 @@ bool ToolkitApp::HandleMouseHook(WPARAM message, const MSLLHOOKSTRUCT& mouse)
         return false;
     }
 
-    if (currentPage_ != Page::Tool || currentTool_ != ToolKind::AutoClicker)
+    if (currentPage_ != Page::Tool || currentTool_ != ToolKind::AutoClicker ||
+        toolHelpTool_ != ToolKind::None)
     {
         return false;
     }
@@ -31583,12 +29081,12 @@ void ToolkitApp::RebuildVisibleToolsCache()
         return;
     }
 
-    for (const ToolDefinition& tool : tools_)
+    for (const auto& id : favoriteOrder_)
     {
-        if (tool.favorite && IsToolAvailable(tool.kind))
-        {
-            visibleToolsCache_.push_back(&tool);
-        }
+        const auto tool = std::find_if(tools_.begin(), tools_.end(),
+            [&](const auto& entry) { return entry.id == id; });
+        if (tool != tools_.end() && IsToolAvailable(tool->kind))
+            visibleToolsCache_.push_back(&*tool);
     }
 }
 
@@ -31617,27 +29115,7 @@ const ToolDefinition* ToolkitApp::FindTool(ToolKind tool) const
 
 RECT ToolkitApp::ToolCardRect(size_t index) const
 {
-    const int columns = 3;
-    const int margin = Dips(42);
-    const int gap = Dips(18);
-    const int top = contentRect_.top + (currentPage_ == Page::AllTools ? Dips(198) : Dips(124)) - scrollOffsetY_;
-    const int viewportWidth = static_cast<int>(contentRect_.right - contentRect_.left);
-    const int availableWidth = std::min(
-        Dips(kHomeContentMaxWidthDip),
-        std::max(1, viewportWidth - (margin * 2)));
-    const int gridLeft = contentRect_.left + (viewportWidth - availableWidth) / 2;
-    const int cardSize = std::max(Dips(160), (availableWidth - (gap * (columns - 1))) / columns);
-    const int column = static_cast<int>(index % columns);
-    const int row = static_cast<int>(index / columns);
-    const int left = gridLeft + (column * (cardSize + gap));
-    const int cardTop = top + (row * (cardSize + gap));
-
-    return {
-        left,
-        cardTop,
-        left + cardSize,
-        cardTop + cardSize
-    };
+    return toolGrid_.CardRect(index);
 }
 
 RECT ToolkitApp::ToolFavoriteRect(const RECT& card) const
@@ -31648,6 +29126,133 @@ RECT ToolkitApp::ToolFavoriteRect(const RECT& card) const
         card.left + Dips(51),
         card.top + Dips(50)
     };
+}
+
+void ToolkitApp::CancelFavoriteDrag()
+{
+    if (favoriteDrag_.phase == rex::ui::FavoriteDrag::Phase::Idle) return;
+    const bool captured = favoriteDrag_.Captured();
+    favoriteDrag_ = {};
+    KillTimer(hwnd_, kFavoriteDragTimerId);
+    if (captured && GetCapture() == hwnd_) ReleaseCapture();
+    InvalidateRect(hwnd_, &contentRect_, FALSE);
+}
+
+void ToolkitApp::UpdateFavoriteDrag(POINT point, ULONGLONG now)
+{
+    using Phase = rex::ui::FavoriteDrag::Phase;
+    auto& drag = favoriteDrag_;
+    drag.cursor = point;
+    if (currentPage_ != Page::Favorites || drag.origins.size() != visibleToolsCache_.size())
+    {
+        CancelFavoriteDrag();
+        return;
+    }
+    const int threshold = Dips(8);
+    drag.moved |= std::abs(point.x - drag.press.x) >= threshold || std::abs(point.y - drag.press.y) >= threshold;
+    if (drag.phase == Phase::Pressed)
+    {
+        if (!drag.Ready(point, now, threshold)) return;
+        drag.phase = Phase::Dragging;
+        drag.liftedAt = drag.lastFrame = now;
+        BOOL effects = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0);
+        drag.animate = effects != FALSE;
+        hoverToolIndex_ = hoverFavoriteIndex_ = -1;
+        KillTimer(hwnd_, kToolGlowTimerId);
+        toolGlowRedrawPending_ = false;
+        if (!SetTimer(hwnd_, kFavoriteDragTimerId, kToolGlowFrameMs, nullptr))
+        {
+            CancelFavoriteDrag();
+            return;
+        }
+        InvalidateRect(hwnd_, &contentRect_, FALSE);
+    }
+    if (drag.moved && PtInRect(&contentRect_, point)) drag.Move(point, toolGrid_, now);
+    ApplyCursorForPoint(point);
+    // The frame timer paints the most recent cursor position, even with a
+    // high polling rate mouse. Reduced motion has no continuous repaint.
+    if (!drag.animate) InvalidateRect(hwnd_, &contentRect_, FALSE);
+}
+
+void ToolkitApp::TickFavoriteDrag()
+{
+    using Drag = rex::ui::FavoriteDrag;
+    auto& drag = favoriteDrag_;
+    const auto now = GetTickCount64();
+    if (drag.phase == Drag::Phase::Landing)
+    {
+        if (now - drag.shiftedAt >= Drag::slideMs)
+        {
+            CancelFavoriteDrag();
+            POINT point{};
+            if (GetCursorPos(&point) && ScreenToClient(hwnd_, &point)) OnMouseMove(point);
+        }
+        else InvalidateRect(hwnd_, &contentRect_, FALSE);
+        return;
+    }
+    if (!drag.Captured()) return;
+    if (GetCapture() != hwnd_) { CancelFavoriteDrag(); return; }
+    if (drag.phase == Drag::Phase::Pressed)
+    {
+        UpdateFavoriteDrag(drag.cursor, now);
+        return;
+    }
+
+    // Scroll progressively near either edge, including when the mouse is still.
+    // A stationary long press on a partially visible card must not scroll.
+    const auto elapsed = std::min<ULONGLONG>(now - drag.lastFrame, 40);
+    drag.lastFrame = now;
+    const auto point = drag.cursor;
+    if (drag.moved && maxScrollOffsetY_ && PtInRect(&contentRect_, point))
+    {
+        const int edge = Dips(64);
+        const int top = std::max<int>(0, contentRect_.top + edge - point.y);
+        const int bottom = std::max<int>(0, point.y - contentRect_.bottom + edge);
+        const int delta = MulDiv(bottom - top, Dips(920) * static_cast<int>(elapsed), edge * 1000);
+        if (delta)
+        {
+            SetScrollOffset(scrollOffsetY_ + delta);
+            drag.Move(point, toolGrid_, now);
+        }
+    }
+    if (drag.animate) InvalidateRect(hwnd_, &contentRect_, FALSE);
+}
+
+void ToolkitApp::FinishFavoriteDrag(POINT point)
+{
+    using Phase = rex::ui::FavoriteDrag::Phase;
+    const auto now = GetTickCount64();
+    UpdateFavoriteDrag(point, now);
+    auto& drag = favoriteDrag_;
+    if (!drag.Captured()) return;
+    const auto& tools = VisibleToolsForCurrentPage();
+    const bool inside = PtInRect(&contentRect_, point) != FALSE;
+    if (drag.phase == Phase::Pressed)
+    {
+        const auto tool = tools[drag.source]->kind;
+        const RECT card = ToolCardRect(drag.source);
+        CancelFavoriteDrag();
+        if (inside && PtInRect(&card, point)) OpenTool(tool);
+        return;
+    }
+
+    const auto destination = inside ? drag.target : drag.source;
+    if (destination != drag.source)
+    {
+        std::vector<std::wstring> ids;
+        for (const auto* tool : tools) ids.push_back(tool->id);
+        rex::ui::MoveFavorite(favoriteOrder_, ids, drag.source, destination);
+        RebuildVisibleToolsCache();
+        SaveFavorites();
+    }
+    drag.Land(toolGrid_, now, destination);
+    // ReleaseCapture synchronously sends WM_CAPTURECHANGED. Landing is no
+    // longer a captured gesture and must survive that notification.
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    if (!drag.animate) CancelFavoriteDrag();
+    ApplyCursorForPoint(point);
+    InvalidateRect(hwnd_, &contentRect_, FALSE);
 }
 
 void ToolkitApp::ToggleFavorite(ToolKind tool)
@@ -31666,6 +29271,10 @@ void ToolkitApp::ToggleFavorite(ToolKind tool)
     }
 
     found->favorite = !found->favorite;
+    if (found->favorite)
+        favoriteOrder_.push_back(found->id);
+    else
+        favoriteOrder_.erase(std::remove(favoriteOrder_.begin(), favoriteOrder_.end(), found->id), favoriteOrder_.end());
     InvalidateToolCardCache();
     SaveFavorites();
     hoverToolIndex_ = -1;
@@ -31779,8 +29388,9 @@ bool ToolkitApp::CanStartMediaDownload() const
         return false;
     }
 
+    std::error_code outputError;
     if (mediaDownloadOptions_.outputFolder.empty() ||
-        !std::filesystem::exists(mediaDownloadOptions_.outputFolder))
+        !std::filesystem::is_directory(mediaDownloadOptions_.outputFolder, outputError))
     {
         return false;
     }
@@ -31834,9 +29444,22 @@ std::wstring ToolkitApp::MediaSetupMessage() const
 
 std::wstring ToolkitApp::CurrentDateTimeLabel() const
 {
+    const auto& a=appSettings_.appearance;
+    if(a.hideClock) return {};
     SYSTEMTIME localTime {};
     GetLocalTime(&localTime);
 
+    if(a.clockStyle)
+    {
+        wchar_t date[128]{},time[100]{};
+        const wchar_t* format=a.clockStyle==1?L"dddd":nullptr;
+        if(a.clockStyle==1 || a.clockStyle>=4)
+            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT,a.clockStyle==4?DATE_SHORTDATE:a.clockStyle==5?DATE_LONGDATE:0,&localTime,format,date,128,nullptr);
+        auto pattern=a.clockStyle==2 ? (a.seconds?L"h:mm:ss tt":L"h:mm tt") :
+            a.clockStyle<=3 ? (a.seconds?L"HH:mm:ss":L"HH:mm") : nullptr;
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT,!pattern && !a.seconds ? TIME_NOSECONDS : 0,&localTime,pattern,time,100);
+        return std::wstring(date)+(*date?L"  ":L"")+time;
+    }
     wchar_t buffer[64] {};
     if (appSettings_.clockFormat == ClockFormat::MonthDay12 ||
         appSettings_.clockFormat == ClockFormat::Friendly12)
@@ -31900,7 +29523,9 @@ std::wstring ToolkitApp::CurrentDateTimeLabel() const
             localTime.wMinute,
             localTime.wSecond);
     }
-    return buffer;
+    std::wstring label=buffer;
+    if(!a.seconds) label.erase(label.rfind(L':'),3);
+    return label;
 }
 
 void ToolkitApp::RefreshClockDisplay()
@@ -31923,124 +29548,6 @@ std::wstring ToolkitApp::StartPageLabel() const
     return appSettings_.startPage == DefaultStartPage::AllTools ? L"All Tools" : L"Favorites";
 }
 
-std::wstring ToolkitApp::ClockFormatLabel() const
-{
-    switch (appSettings_.clockFormat)
-    {
-    case ClockFormat::MonthDay12:
-        return L"MM/DD/YYYY 12-hour";
-    case ClockFormat::Iso24:
-        return L"YYYY-MM-DD 24-hour";
-    case ClockFormat::Friendly12:
-        return L"Weekday + 12-hour";
-    case ClockFormat::MonthDay24:
-        return L"MM/DD/YYYY 24-hour";
-    }
-    return L"MM/DD/YYYY 24-hour";
-}
-
-std::wstring ToolkitApp::ThemeLabel() const
-{
-    switch (appSettings_.theme)
-    {
-    case AppTheme::Light:
-        return L"Light";
-    case AppTheme::Midnight:
-        return L"Midnight";
-    case AppTheme::Forest:
-        return L"Forest";
-    case AppTheme::Rose:
-        return L"Rose";
-    case AppTheme::HighContrast:
-        return L"High Contrast";
-    case AppTheme::Dark:
-        return L"Dark";
-    }
-    return L"Dark";
-}
-
-std::wstring ToolkitApp::BackgroundTypeLabel() const
-{
-    switch (appSettings_.appearance.backgroundType)
-    {
-    case BackgroundType::CustomImage: return L"Custom Image";
-    case BackgroundType::Gradient: return L"Gradient";
-    case BackgroundType::Default: return L"Default";
-    }
-    return L"Default";
-}
-
-std::wstring ToolkitApp::BackgroundPresetLabel() const
-{
-    switch (appSettings_.appearance.preset)
-    {
-    case BackgroundPreset::Blurred: return L"Blurred";
-    case BackgroundPreset::DarkGlass: return L"Dark Glass";
-    case BackgroundPreset::Cinematic: return L"Cinematic";
-    case BackgroundPreset::Vibrant: return L"Vibrant";
-    case BackgroundPreset::Minimal: return L"Minimal";
-    case BackgroundPreset::Subtle: return L"Subtle";
-    }
-    return L"Subtle";
-}
-
-std::wstring ToolkitApp::BackgroundScaleLabel() const
-{
-    switch (appSettings_.appearance.scaleMode)
-    {
-    case BackgroundScaleMode::Contain: return L"Contain";
-    case BackgroundScaleMode::Stretch: return L"Stretch";
-    case BackgroundScaleMode::Tile: return L"Tile";
-    case BackgroundScaleMode::Original: return L"Original Size";
-    case BackgroundScaleMode::Cover: return L"Cover";
-    }
-    return L"Cover";
-}
-
-std::wstring ToolkitApp::BackgroundPositionLabel() const
-{
-    static constexpr const wchar_t* labels[] {
-        L"Center", L"Top", L"Bottom", L"Left", L"Right",
-        L"Top Left", L"Top Right", L"Bottom Left", L"Bottom Right", L"Custom"
-    };
-    return labels[std::clamp(static_cast<int>(appSettings_.appearance.position), 0, 9)];
-}
-
-std::wstring ToolkitApp::BackgroundVignetteLabel() const
-{
-    switch (appSettings_.appearance.vignette)
-    {
-    case BackgroundVignette::Off: return L"Off";
-    case BackgroundVignette::Medium: return L"Medium";
-    case BackgroundVignette::High: return L"High";
-    case BackgroundVignette::Low: return L"Low";
-    }
-    return L"Low";
-}
-
-std::wstring ToolkitApp::GradientDirectionLabel() const
-{
-    switch (appSettings_.appearance.gradientDirection)
-    {
-    case GradientDirection::TopToBottom: return L"Top to Bottom";
-    case GradientDirection::LeftToRight: return L"Left to Right";
-    case GradientDirection::Radial: return L"Radial";
-    case GradientDirection::Diagonal: return L"Diagonal";
-    }
-    return L"Diagonal";
-}
-
-std::wstring ToolkitApp::UiSurfaceStyleLabel() const
-{
-    switch (appSettings_.appearance.uiSurfaceStyle)
-    {
-    case UiSurfaceStyle::Translucent: return L"Translucent";
-    case UiSurfaceStyle::Glass: return L"Glass";
-    case UiSurfaceStyle::Solid: return L"Solid";
-    }
-    return L"Solid";
-}
-
 std::filesystem::path ToolkitApp::AppearanceBackgroundsDirectory() const
 {
     // Kept as a dedicated directory so a thumbnail-backed library can be added later.
@@ -32055,18 +29562,16 @@ std::filesystem::path ToolkitApp::AppearanceImagePath() const
     }
 
     const std::filesystem::path relative(appSettings_.appearance.imageRelativePath);
-    if (relative.is_absolute() || appSettings_.appearance.imageRelativePath.find(L"..") != std::wstring::npos)
+    if (!rex::studio::SafePath(relative.wstring()))
     {
         return {};
     }
     return std::filesystem::path(SettingsDirectory()) / relative;
 }
 
-bool ToolkitApp::LoadAppearanceSourceImage(std::wstring& errorMessage)
+bool ToolkitApp::DecodePicture(const std::filesystem::path& path,Picture& resultImage)
 {
-    errorMessage.clear();
-    appearanceSourceBitmap_.reset();
-    const std::filesystem::path path = AppearanceImagePath();
+    auto& errorMessage=resultImage.status;
     std::error_code fileError;
     if (path.empty() || !std::filesystem::is_regular_file(path, fileError))
     {
@@ -32095,6 +29600,7 @@ bool ToolkitApp::LoadAppearanceSourceImage(std::wstring& errorMessage)
         UINT sourceWidth = 0;
         UINT sourceHeight = 0;
         if (SUCCEEDED(result)) result = frame->GetSize(&sourceWidth, &sourceHeight);
+        resultImage.original={LONG(sourceWidth),LONG(sourceHeight)};
         IWICBitmapSource* bitmapSource = frame;
         if (SUCCEEDED(result) && sourceWidth > 0 && sourceHeight > 0 && std::max(sourceWidth, sourceHeight) > maxProcessedDimension)
         {
@@ -32165,20 +29671,44 @@ bool ToolkitApp::LoadAppearanceSourceImage(std::wstring& errorMessage)
         optimizedImage = true;
     }
 
-    appearanceStatusMessage_ = optimizedImage
+    resultImage.status = optimizedImage
         ? L"This large image was optimized for smoother performance."
         : L"Background image ready. Stored locally on this PC.";
 
-    appearanceSourceBitmap_ = std::move(decoded);
+    resultImage.full = std::move(decoded);
+    if(std::max(sourceWidth,sourceHeight)>768)
+    {
+        const double scale=768.0/std::max(sourceWidth,sourceHeight);
+        int w=std::max(1,int(std::round(scale*sourceWidth))),h=std::max(1,int(std::round(scale*sourceHeight)));
+        auto draft=std::make_unique<Gdiplus::Bitmap>(w,h,PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(draft.get());
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        if(g.DrawImage(resultImage.full.get(),0,0,w,h)==Gdiplus::Ok) resultImage.draft=std::move(draft);
+    }
     return true;
+}
+
+void ToolkitApp::UsePicture(Picture& picture)
+{
+    appearanceSourceBitmap_=std::move(picture.full);
+    draftSource_=std::move(picture.draft);
+    appearanceStatusMessage_=picture.status;
+    pictureDimensions_=picture.original;
+    comparisonKey_.clear();
+    appearanceSourceReloadPending_=false;
+    finishKey_.clear();
+    InvalidateAppearanceBackgroundCache();
+    InvalidateToolCardCache();
+    InvalidateRect(hwnd_,nullptr,FALSE);
 }
 
 void ToolkitApp::InvalidateAppearanceBackgroundCache(bool reloadSource)
 {
     appearanceBackgroundCacheDirty_ = true;
-    appearancePreviewBackgroundCacheDirty_ = true;
+    ++wallpaperVersion_;
     if (reloadSource)
     {
+        draftSource_.reset();
         appearanceSourceReloadPending_ = true;
         appearanceSourceBitmap_.reset();
     }
@@ -32203,212 +29733,9 @@ void ToolkitApp::ReleaseAppearanceBackgroundNativeCache()
     }
 }
 
-void ToolkitApp::EnsureAppearanceBackgroundCache()
-{
-    const AppearanceSettings& appearance = appSettings_.appearance;
-    if (appearance.backgroundType == BackgroundType::CustomImage && appearanceSourceReloadPending_)
-    {
-        std::wstring errorMessage;
-        if (!LoadAppearanceSourceImage(errorMessage))
-        {
-            appearanceStatusMessage_ = errorMessage;
-        }
-        appearanceSourceReloadPending_ = false;
-    }
-    if (!appearance.backgroundEnabled || appearance.backgroundType == BackgroundType::Default)
-    {
-        ReleaseAppearanceBackgroundNativeCache();
-        appearanceBackgroundCache_.reset();
-        appearanceBackgroundCacheSize_ = {};
-        appearanceBackgroundCacheDirty_ = false;
-        return;
-    }
-
-    const int width = std::max(1L, clientRect_.right - clientRect_.left);
-    const int height = std::max(1L, clientRect_.bottom - clientRect_.top);
-    if (appearanceBackgroundCacheSize_.cx != width || appearanceBackgroundCacheSize_.cy != height)
-    {
-        appearanceBackgroundCacheDirty_ = true;
-    }
-    if (!appearanceBackgroundCacheDirty_)
-    {
-        return;
-    }
-
-    if (appearance.backgroundType == BackgroundType::CustomImage && !appearanceSourceBitmap_)
-    {
-        ReleaseAppearanceBackgroundNativeCache();
-        appearanceBackgroundCache_.reset();
-        appearanceBackgroundCacheSize_ = {};
-        appearanceBackgroundCacheDirty_ = false;
-        return;
-    }
-
-    auto cache = std::make_unique<Gdiplus::Bitmap>(width, height, PixelFormat32bppPARGB);
-    if (cache->GetLastStatus() != Gdiplus::Ok)
-    {
-        appearanceStatusMessage_ = L"The background could not be processed. The default background is being used.";
-        ReleaseAppearanceBackgroundNativeCache();
-        appearanceBackgroundCache_.reset();
-        appearanceBackgroundCacheDirty_ = false;
-        return;
-    }
-
-    const ThemePalette palette = PaletteForTheme(appSettings_.theme);
-    auto color = [](COLORREF value, BYTE alpha = 255)
-    {
-        return Gdiplus::Color(alpha, GetRValue(value), GetGValue(value), GetBValue(value));
-    };
-    Gdiplus::Graphics graphics(cache.get());
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    graphics.Clear(color(palette.appBackground));
-
-    if (appearance.backgroundType == BackgroundType::CustomImage)
-    {
-        auto imageLayer = std::make_unique<Gdiplus::Bitmap>(width, height, PixelFormat32bppPARGB);
-        Gdiplus::Graphics imageGraphics(imageLayer.get());
-        imageGraphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-        imageGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        const int imageWidth = static_cast<int>(appearanceSourceBitmap_->GetWidth());
-        const int imageHeight = static_cast<int>(appearanceSourceBitmap_->GetHeight());
-        const double coverScale = std::max(
-            static_cast<double>(width) / std::max(1, imageWidth),
-            static_cast<double>(height) / std::max(1, imageHeight));
-        const double scale = coverScale * static_cast<double>(std::clamp(appearance.imageZoom, 25, 300)) / 100.0;
-        const int drawWidth = std::max(1, static_cast<int>(std::round(imageWidth * scale)));
-        const int drawHeight = std::max(1, static_cast<int>(std::round(imageHeight * scale)));
-        const float centerX = static_cast<float>(width) * 0.5f + static_cast<float>(appearance.offsetX * width) / 200.0f;
-        const float centerY = static_cast<float>(height) * 0.5f + static_cast<float>(appearance.offsetY * height) / 200.0f;
-        imageGraphics.TranslateTransform(centerX, centerY);
-        imageGraphics.RotateTransform(static_cast<Gdiplus::REAL>(appearance.imageRotation));
-        imageGraphics.DrawImage(
-            appearanceSourceBitmap_.get(),
-            -drawWidth / 2,
-            -drawHeight / 2,
-            drawWidth,
-            drawHeight);
-        imageGraphics.ResetTransform();
-
-        Gdiplus::Bitmap* layerToDraw = imageLayer.get();
-        std::unique_ptr<Gdiplus::Bitmap> blurredLayer;
-        if (appearance.blur > 0)
-        {
-            const int factor = 1 + appearance.blur / 4;
-            const int smallWidth = std::max(1, width / factor);
-            const int smallHeight = std::max(1, height / factor);
-            Gdiplus::Bitmap downsampled(smallWidth, smallHeight, PixelFormat32bppPARGB);
-            Gdiplus::Graphics smallGraphics(&downsampled);
-            smallGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-            smallGraphics.DrawImage(imageLayer.get(), 0, 0, smallWidth, smallHeight);
-            blurredLayer = std::make_unique<Gdiplus::Bitmap>(width, height, PixelFormat32bppPARGB);
-            Gdiplus::Graphics blurGraphics(blurredLayer.get());
-            blurGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-            blurGraphics.DrawImage(&downsampled, 0, 0, width, height);
-            layerToDraw = blurredLayer.get();
-        }
-
-        const float alpha = static_cast<float>(appearance.opacity) / 100.0f;
-        Gdiplus::ColorMatrix alphaMatrix {
-            1, 0, 0, 0, 0,
-            0, 1, 0, 0, 0,
-            0, 0, 1, 0, 0,
-            0, 0, 0, alpha, 0,
-            0, 0, 0, 0, 1
-        };
-        Gdiplus::ImageAttributes attributes;
-        attributes.SetColorMatrix(&alphaMatrix);
-        graphics.DrawImage(layerToDraw, Gdiplus::Rect(0, 0, width, height), 0, 0, width, height, Gdiplus::UnitPixel, &attributes);
-    }
-    else
-    {
-        const BYTE alpha = static_cast<BYTE>(std::clamp(appearance.gradientIntensity, 0, 100) * 255 / 100);
-        if (appearance.gradientDirection == GradientDirection::Radial)
-        {
-            Gdiplus::GraphicsPath path;
-            path.AddEllipse(0, 0, width, height);
-            Gdiplus::PathGradientBrush brush(&path);
-            brush.SetCenterColor(color(appearance.gradientColor1, alpha));
-            Gdiplus::Color edge = color(appearance.gradientColor2, alpha);
-            INT count = 1;
-            brush.SetSurroundColors(&edge, &count);
-            graphics.FillRectangle(&brush, 0, 0, width, height);
-        }
-        else
-        {
-            Gdiplus::Point start(0, 0);
-            Gdiplus::Point end(width, height);
-            if (appearance.gradientDirection == GradientDirection::TopToBottom) end = { 0, height };
-            else if (appearance.gradientDirection == GradientDirection::LeftToRight) end = { width, 0 };
-            Gdiplus::LinearGradientBrush brush(start, end, color(appearance.gradientColor1, alpha), color(appearance.gradientColor2, alpha));
-            graphics.FillRectangle(&brush, 0, 0, width, height);
-        }
-    }
-
-    const int protectedMinimum = appSettings_.theme == AppTheme::Light ? 20 : 32;
-    const int effectiveDarken = appearance.protectReadability
-        ? std::max(appearance.darken, protectedMinimum)
-        : appearance.darken;
-    if (effectiveDarken > appearance.darken)
-    {
-        appearanceStatusMessage_ = L"Readability protection is quietly strengthening the theme overlay.";
-    }
-    if (effectiveDarken > 0)
-    {
-        Gdiplus::SolidBrush darkenBrush(color(palette.appBackground, static_cast<BYTE>(effectiveDarken * 255 / 100)));
-        graphics.FillRectangle(&darkenBrush, 0, 0, width, height);
-    }
-
-    const bool blend = appearance.backgroundType == BackgroundType::Gradient
-        ? appearance.gradientBlendWithTheme
-        : appearance.blendWithTheme;
-    if (blend && appearance.tintStrength > 0)
-    {
-        const BYTE tintAlpha = static_cast<BYTE>(appearance.tintStrength * 110 / 100);
-        Gdiplus::SolidBrush tintBrush(color(palette.accent, tintAlpha));
-        graphics.FillRectangle(&tintBrush, 0, 0, width, height);
-    }
-
-    int vignetteAlpha = 0;
-    switch (appearance.vignette)
-    {
-    case BackgroundVignette::Low: vignetteAlpha = 45; break;
-    case BackgroundVignette::Medium: vignetteAlpha = 85; break;
-    case BackgroundVignette::High: vignetteAlpha = 130; break;
-    case BackgroundVignette::Off: break;
-    }
-    if (vignetteAlpha > 0)
-    {
-        Gdiplus::GraphicsPath path;
-        path.AddRectangle(Gdiplus::Rect(0, 0, width, height));
-        Gdiplus::PathGradientBrush vignette(&path);
-        vignette.SetCenterColor(Gdiplus::Color(0, 0, 0, 0));
-        Gdiplus::Color edge(static_cast<BYTE>(vignetteAlpha), 0, 0, 0);
-        INT count = 1;
-        vignette.SetSurroundColors(&edge, &count);
-        graphics.FillRectangle(&vignette, 0, 0, width, height);
-    }
-
-    ReleaseAppearanceBackgroundNativeCache();
-    HBITMAP nativeBitmap = nullptr;
-    if (cache->GetHBITMAP(Gdiplus::Color(255, 0, 0, 0), &nativeBitmap) == Gdiplus::Ok && nativeBitmap)
-    {
-        HDC nativeDc = CreateCompatibleDC(nullptr);
-        if (nativeDc)
-        {
-            appearanceBackgroundCacheBitmap_ = nativeBitmap;
-            appearanceBackgroundCacheDc_ = nativeDc;
-            appearanceBackgroundCachePreviousBitmap_ = static_cast<HBITMAP>(SelectObject(nativeDc, nativeBitmap));
-        }
-        else
-        {
-            DeleteObject(nativeBitmap);
-        }
-    }
-    appearanceBackgroundCache_ = std::move(cache);
-    appearanceBackgroundCacheSize_ = { width, height };
-    appearanceBackgroundCacheDirty_ = false;
-}
+#include "Wallpaper.inl"
+#include "AppearanceStudio.inl"
+#include "StudioWorkspace.inl"
 
 void ToolkitApp::PaintAppBackground(HDC hdc)
 {
@@ -32416,7 +29743,7 @@ void ToolkitApp::PaintAppBackground(HDC hdc)
     {
         EnsureAppearanceBackgroundCache();
     }
-    if (!appearanceBackgroundCache_)
+    if (!appearanceBackgroundCache_ && !appearanceBackgroundCacheDc_)
     {
         FillSolidRect(hdc, clientRect_, kAppBackground);
         return;
@@ -32425,7 +29752,7 @@ void ToolkitApp::PaintAppBackground(HDC hdc)
     {
         const int destinationWidth = std::max(1L, clientRect_.right - clientRect_.left);
         const int destinationHeight = std::max(1L, clientRect_.bottom - clientRect_.top);
-        if (destinationWidth == appearanceBackgroundCacheSize_.cx && destinationHeight == appearanceBackgroundCacheSize_.cy)
+        if (destinationWidth == nativeSize_.cx && destinationHeight == nativeSize_.cy)
         {
             RECT clip {};
             if (GetClipBox(hdc, &clip) != NULLREGION)
@@ -32448,7 +29775,7 @@ void ToolkitApp::PaintAppBackground(HDC hdc)
             StretchBlt(
                 hdc, 0, 0, destinationWidth, destinationHeight,
                 appearanceBackgroundCacheDc_, 0, 0,
-                appearanceBackgroundCacheSize_.cx, appearanceBackgroundCacheSize_.cy,
+                nativeSize_.cx, nativeSize_.cy,
                 SRCCOPY);
         }
         return;
@@ -32456,545 +29783,6 @@ void ToolkitApp::PaintAppBackground(HDC hdc)
     Gdiplus::Graphics graphics(hdc);
     graphics.SetInterpolationMode(liveResize_ ? Gdiplus::InterpolationModeLowQuality : Gdiplus::InterpolationModeHighQualityBilinear);
     graphics.DrawImage(appearanceBackgroundCache_.get(), 0, 0, clientRect_.right, clientRect_.bottom);
-}
-
-void ToolkitApp::PaintAppearancePreview(HDC hdc, const RECT& logicalBounds)
-{
-    POINT viewportOrigin {};
-    GetViewportOrgEx(hdc, &viewportOrigin);
-
-    RECT bounds = logicalBounds;
-    OffsetRect(&bounds, viewportOrigin.x, viewportOrigin.y);
-
-    const int savedDc = SaveDC(hdc);
-    if (savedDc == 0)
-    {
-        return;
-    }
-    struct ScopedDcRestore
-    {
-        HDC dc;
-        int state;
-        ~ScopedDcRestore()
-        {
-            RestoreDC(dc, state);
-        }
-    };
-    [[maybe_unused]] ScopedDcRestore restore { hdc, savedDc };
-    SetViewportOrgEx(hdc, 0, 0, nullptr);
-
-    RECT paintClip {};
-    const int clipType = GetClipBox(hdc, &paintClip);
-    if (clipType == NULLREGION || (clipType != ERROR && !RectsOverlap(bounds, paintClip)))
-    {
-        return;
-    }
-
-    const int displayWidth = std::max(1L, bounds.right - bounds.left);
-    const int displayHeight = std::max(1L, bounds.bottom - bounds.top);
-    const bool draftRender = appearancePreviewDragging_ || appearanceSliderDragging_ != AppearanceSlider::None;
-    const int width = draftRender ? std::max(1, displayWidth / 2) : displayWidth;
-    const int height = draftRender ? std::max(1, displayHeight / 2) : displayHeight;
-    const AppearanceSettings& appearance = appSettings_.appearance;
-    const bool positioningView =
-        appearance.backgroundType == BackgroundType::CustomImage;
-    const ThemePalette palette = PaletteForTheme(appSettings_.theme);
-    auto color = [](COLORREF value, BYTE alpha = 255)
-    {
-        return Gdiplus::Color(alpha, GetRValue(value), GetGValue(value), GetBValue(value));
-    };
-
-    const bool rebuildPreview =
-        !appearancePreviewBackgroundCache_ ||
-        appearancePreviewBackgroundCacheDirty_ ||
-        appearancePreviewBackgroundCacheSize_.cx != width ||
-        appearancePreviewBackgroundCacheSize_.cy != height ||
-        appearancePreviewBackgroundCachePositioning_ != positioningView ||
-        appearancePreviewBackgroundCacheDraft_ != draftRender;
-    if (rebuildPreview)
-    {
-        auto preview = std::make_unique<Gdiplus::Bitmap>(width, height, PixelFormat32bppPARGB);
-        if (!preview || preview->GetLastStatus() != Gdiplus::Ok)
-        {
-            appearancePreviewBackgroundCache_.reset();
-            return;
-        }
-        Gdiplus::Graphics previewGraphics(preview.get());
-        previewGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        previewGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        previewGraphics.Clear(color(palette.appBackground));
-
-    if ((appearance.backgroundEnabled || positioningView) &&
-        appearance.backgroundType == BackgroundType::CustomImage &&
-        appearanceSourceBitmap_)
-    {
-        Gdiplus::Bitmap imageLayer(width, height, PixelFormat32bppPARGB);
-        Gdiplus::Graphics imageGraphics(&imageLayer);
-        imageGraphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-        imageGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        const int imageWidth = static_cast<int>(appearanceSourceBitmap_->GetWidth());
-        const int imageHeight = static_cast<int>(appearanceSourceBitmap_->GetHeight());
-        const double coverScale = std::max(
-            static_cast<double>(width) / std::max(1, imageWidth),
-            static_cast<double>(height) / std::max(1, imageHeight));
-        const double scale = coverScale * static_cast<double>(std::clamp(appearance.imageZoom, 25, 300)) / 100.0;
-        const int drawWidth = std::max(1, static_cast<int>(std::round(imageWidth * scale)));
-        const int drawHeight = std::max(1, static_cast<int>(std::round(imageHeight * scale)));
-        const float centerX = static_cast<float>(width) * 0.5f + static_cast<float>(appearance.offsetX * width) / 200.0f;
-        const float centerY = static_cast<float>(height) * 0.5f + static_cast<float>(appearance.offsetY * height) / 200.0f;
-        imageGraphics.TranslateTransform(centerX, centerY);
-        imageGraphics.RotateTransform(static_cast<Gdiplus::REAL>(appearance.imageRotation));
-        imageGraphics.DrawImage(appearanceSourceBitmap_.get(), -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
-        imageGraphics.ResetTransform();
-
-        Gdiplus::Bitmap* layer = &imageLayer;
-        std::unique_ptr<Gdiplus::Bitmap> blurred;
-        if (!positioningView && appearance.blur > 0)
-        {
-            const int factor = 1 + appearance.blur / 5;
-            const int smallWidth = std::max(1, width / factor);
-            const int smallHeight = std::max(1, height / factor);
-            Gdiplus::Bitmap downsampled(smallWidth, smallHeight, PixelFormat32bppPARGB);
-            Gdiplus::Graphics smallGraphics(&downsampled);
-            smallGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-            smallGraphics.DrawImage(&imageLayer, 0, 0, smallWidth, smallHeight);
-            blurred = std::make_unique<Gdiplus::Bitmap>(width, height, PixelFormat32bppPARGB);
-            Gdiplus::Graphics blurGraphics(blurred.get());
-            blurGraphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-            blurGraphics.DrawImage(&downsampled, 0, 0, width, height);
-            layer = blurred.get();
-        }
-
-        const float alpha = positioningView
-            ? 1.0f
-            : static_cast<float>(appearance.opacity) / 100.0f;
-        Gdiplus::ColorMatrix alphaMatrix {
-            1, 0, 0, 0, 0,
-            0, 1, 0, 0, 0,
-            0, 0, 1, 0, 0,
-            0, 0, 0, alpha, 0,
-            0, 0, 0, 0, 1
-        };
-        Gdiplus::ImageAttributes attributes;
-        attributes.SetColorMatrix(&alphaMatrix);
-        previewGraphics.DrawImage(layer, Gdiplus::Rect(0, 0, width, height), 0, 0, width, height, Gdiplus::UnitPixel, &attributes);
-    }
-    else if (appearance.backgroundEnabled && appearance.backgroundType == BackgroundType::Gradient)
-    {
-        const BYTE alpha = static_cast<BYTE>(appearance.gradientIntensity * 255 / 100);
-        if (appearance.gradientDirection == GradientDirection::Radial)
-        {
-            Gdiplus::GraphicsPath path;
-            path.AddEllipse(0, 0, width, height);
-            Gdiplus::PathGradientBrush brush(&path);
-            brush.SetCenterColor(color(appearance.gradientColor1, alpha));
-            Gdiplus::Color edge = color(appearance.gradientColor2, alpha);
-            INT count = 1;
-            brush.SetSurroundColors(&edge, &count);
-            previewGraphics.FillRectangle(&brush, 0, 0, width, height);
-        }
-        else
-        {
-            Gdiplus::Point end(width, height);
-            if (appearance.gradientDirection == GradientDirection::TopToBottom) end = { 0, height };
-            else if (appearance.gradientDirection == GradientDirection::LeftToRight) end = { width, 0 };
-            Gdiplus::LinearGradientBrush brush({ 0, 0 }, end, color(appearance.gradientColor1, alpha), color(appearance.gradientColor2, alpha));
-            previewGraphics.FillRectangle(&brush, 0, 0, width, height);
-        }
-    }
-
-        if (!positioningView && appearance.backgroundEnabled && appearance.backgroundType != BackgroundType::Default)
-        {
-        const int protectedMinimum = appSettings_.theme == AppTheme::Light ? 20 : 32;
-        const int darken = appearance.protectReadability ? std::max(appearance.darken, protectedMinimum) : appearance.darken;
-        Gdiplus::SolidBrush darkenBrush(color(palette.appBackground, static_cast<BYTE>(darken * 255 / 100)));
-        previewGraphics.FillRectangle(&darkenBrush, 0, 0, width, height);
-        const bool blend = appearance.backgroundType == BackgroundType::Gradient ? appearance.gradientBlendWithTheme : appearance.blendWithTheme;
-        if (blend && appearance.tintStrength > 0)
-        {
-            Gdiplus::SolidBrush tintBrush(color(palette.accent, static_cast<BYTE>(appearance.tintStrength * 110 / 100)));
-            previewGraphics.FillRectangle(&tintBrush, 0, 0, width, height);
-        }
-        int vignetteAlpha = 0;
-        if (appearance.vignette == BackgroundVignette::Low) vignetteAlpha = 45;
-        else if (appearance.vignette == BackgroundVignette::Medium) vignetteAlpha = 85;
-        else if (appearance.vignette == BackgroundVignette::High) vignetteAlpha = 130;
-        if (vignetteAlpha > 0)
-        {
-            Gdiplus::GraphicsPath path;
-            path.AddRectangle(Gdiplus::Rect(0, 0, width, height));
-            Gdiplus::PathGradientBrush vignette(&path);
-            vignette.SetCenterColor(Gdiplus::Color(0, 0, 0, 0));
-            Gdiplus::Color edge(static_cast<BYTE>(vignetteAlpha), 0, 0, 0);
-            INT count = 1;
-            vignette.SetSurroundColors(&edge, &count);
-            previewGraphics.FillRectangle(&vignette, 0, 0, width, height);
-        }
-        }
-
-        if (positioningView)
-        {
-            previewGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            previewGraphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-            const Gdiplus::REAL guideScale =
-                static_cast<Gdiplus::REAL>(width) /
-                static_cast<Gdiplus::REAL>(displayWidth);
-            const Gdiplus::REAL guideWidth = std::max<Gdiplus::REAL>(
-                1.0f,
-                static_cast<Gdiplus::REAL>(Dips(1)) * guideScale);
-            Gdiplus::Pen thirdsPen(
-                Gdiplus::Color(78, GetRValue(kTextPrimary), GetGValue(kTextPrimary), GetBValue(kTextPrimary)),
-                guideWidth);
-            for (int division = 1; division <= 2; ++division)
-            {
-                const int x = MulDiv(width, division, 3);
-                const int y = MulDiv(height, division, 3);
-                previewGraphics.DrawLine(&thirdsPen, x, 0, x, height);
-                previewGraphics.DrawLine(&thirdsPen, 0, y, width, y);
-            }
-        }
-
-        appearancePreviewBackgroundCache_ = std::move(preview);
-        appearancePreviewBackgroundCacheSize_ = { width, height };
-        appearancePreviewBackgroundCachePositioning_ = positioningView;
-        appearancePreviewBackgroundCacheDraft_ = draftRender;
-
-        appearancePreviewBackgroundCacheDirty_ = false;
-    }
-
-    if (!appearancePreviewBackgroundCache_)
-    {
-        return;
-    }
-
-    Gdiplus::Graphics graphics(hdc);
-    Gdiplus::GraphicsPath clip;
-    const int radius = Dips(14);
-    clip.AddArc(bounds.left, bounds.top, radius * 2, radius * 2, 180, 90);
-    clip.AddArc(bounds.right - radius * 2, bounds.top, radius * 2, radius * 2, 270, 90);
-    clip.AddArc(bounds.right - radius * 2, bounds.bottom - radius * 2, radius * 2, radius * 2, 0, 90);
-    clip.AddArc(bounds.left, bounds.bottom - radius * 2, radius * 2, radius * 2, 90, 90);
-    clip.CloseFigure();
-    graphics.SetClip(&clip);
-    graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-    graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighSpeed);
-    if (width == displayWidth && height == displayHeight)
-    {
-        graphics.DrawImage(
-            appearancePreviewBackgroundCache_.get(),
-            Gdiplus::Rect(bounds.left, bounds.top, displayWidth, displayHeight),
-            0,
-            0,
-            width,
-            height,
-            Gdiplus::UnitPixel);
-    }
-    else
-    {
-        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-        graphics.DrawImage(appearancePreviewBackgroundCache_.get(), bounds.left, bounds.top, displayWidth, displayHeight);
-    }
-    graphics.ResetClip();
-
-    if (positioningView)
-    {
-        return;
-    }
-
-    const int inset = Dips(12);
-    RECT topBar { bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.top + Dips(56) };
-    FillUiSurfaceRoundRect(hdc, topBar, Dips(9), kSidebarBackground, UiSurfaceRole::Header);
-    StrokeRoundRect(hdc, topBar, Dips(9), kBorder);
-
-    RECT logoRect {
-        topBar.left + Dips(9),
-        topBar.top + Dips(6),
-        topBar.left + Dips(41),
-        topBar.bottom - Dips(6)
-    };
-    PaintLogo(hdc, logoRect);
-
-    const std::array<const wchar_t*, 3> previewNavLabels { L"Favorites", L"All Tools", L"Settings" };
-    const int previewNavWidth = Dips(72);
-    const int previewNavGap = Dips(5);
-    const int previewNavTotal = previewNavWidth * 3 + previewNavGap * 2;
-    int previewNavLeft = std::max(
-        logoRect.right + Dips(8),
-        topBar.left + ((topBar.right - topBar.left) - previewNavTotal) / 2);
-    if (previewNavLeft + previewNavTotal > topBar.right - Dips(8))
-    {
-        previewNavLeft = topBar.right - Dips(8) - previewNavTotal;
-    }
-    for (size_t index = 0; index < previewNavLabels.size(); ++index)
-    {
-        RECT navItem {
-            previewNavLeft + static_cast<int>(index) * (previewNavWidth + previewNavGap),
-            topBar.top + Dips(7),
-            previewNavLeft + static_cast<int>(index) * (previewNavWidth + previewNavGap) + previewNavWidth,
-            topBar.bottom - Dips(7)
-        };
-        if (index == 2)
-        {
-            FillUiSurfaceRoundRect(hdc, navItem, Dips(8), kDropdownSelected, UiSurfaceRole::Control);
-            StrokeRoundRect(hdc, navItem, Dips(8), kAccentSoft);
-        }
-        DrawTextLine(
-            hdc,
-            previewNavLabels[index],
-            navItem,
-            bodyFont_,
-            index == 2 ? kTextPrimary : kTextSecondary,
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-
-    const int bodyTop = topBar.bottom + Dips(10);
-    const int railWidth = std::clamp(
-        static_cast<int>(bounds.right - bounds.left) / 4,
-        Dips(94),
-        Dips(132));
-    RECT rail { bounds.left + inset, bodyTop, bounds.left + inset + railWidth, bounds.bottom - inset };
-    FillRoundRect(hdc, rail, Dips(9), kPanelBackground);
-    StrokeRoundRect(hdc, rail, Dips(9), kBorder);
-    RECT railTitle { rail.left + Dips(12), rail.top + Dips(8), rail.right - Dips(10), rail.top + Dips(32) };
-    DrawTextLine(hdc, L"Settings", railTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    const std::array<const wchar_t*, 3> railLabels { L"General", L"Appearance", L"About" };
-    for (size_t index = 0; index < railLabels.size(); ++index)
-    {
-        RECT railItem {
-            rail.left + Dips(8),
-            railTitle.bottom + Dips(4) + static_cast<int>(index) * Dips(34),
-            rail.right - Dips(8),
-            railTitle.bottom + Dips(32) + static_cast<int>(index) * Dips(34)
-        };
-        if (index == 1)
-        {
-            FillUiSurfaceRoundRect(hdc, railItem, Dips(7), kDropdownSelected, UiSurfaceRole::Control);
-            RECT accentBar { railItem.left + Dips(5), railItem.top + Dips(7), railItem.left + Dips(8), railItem.bottom - Dips(7) };
-            FillRoundRect(hdc, accentBar, Dips(2), kAccent);
-        }
-        RECT railText = railItem;
-        railText.left += Dips(index == 1 ? 15 : 10);
-        DrawTextLine(
-            hdc,
-            railLabels[index],
-            railText,
-            bodyFont_,
-            index == 1 ? kTextPrimary : kTextSecondary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-
-    RECT contentPanel { rail.right + Dips(10), bodyTop, bounds.right - inset, bounds.bottom - inset };
-    FillRoundRect(hdc, contentPanel, Dips(9), kPanelBackground);
-    StrokeRoundRect(hdc, contentPanel, Dips(9), kBorder);
-    RECT contentTitle {
-        contentPanel.left + Dips(14),
-        contentPanel.top + Dips(9),
-        contentPanel.right - Dips(14),
-        contentPanel.top + Dips(35)
-    };
-    DrawTextLine(hdc, L"Appearance", contentTitle, navFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    RECT contentSubtitle = contentTitle;
-    contentSubtitle.top = contentTitle.bottom;
-    contentSubtitle.bottom = contentSubtitle.top + Dips(21);
-    DrawTextLine(
-        hdc,
-        L"Live preview of your current look",
-        contentSubtitle,
-        bodyFont_,
-        kTextSecondary,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    const int sectionLeft = contentPanel.left + Dips(14);
-    const int sectionRight = contentPanel.right - Dips(14);
-    RECT backgroundCard {
-        sectionLeft,
-        contentSubtitle.bottom + Dips(9),
-        sectionRight,
-        std::min(contentPanel.bottom - Dips(72), contentSubtitle.bottom + Dips(67))
-    };
-    if (backgroundCard.bottom > backgroundCard.top + Dips(28))
-    {
-        FillRoundRect(hdc, backgroundCard, Dips(8), kInputBackground);
-        StrokeRoundRect(hdc, backgroundCard, Dips(8), kBorder);
-        RECT backgroundTitle = ShrinkRect(backgroundCard, Dips(12), 0);
-        backgroundTitle.bottom = backgroundTitle.top + Dips(26);
-        DrawTextLine(hdc, L"Background Studio", backgroundTitle, bodyFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        RECT backgroundValue = backgroundTitle;
-        backgroundValue.top = backgroundTitle.bottom - Dips(1);
-        backgroundValue.bottom = backgroundCard.bottom - Dips(5);
-        DrawTextLine(
-            hdc,
-            appSettings_.appearance.backgroundType == BackgroundType::CustomImage
-                ? L"Custom image"
-                : appSettings_.appearance.backgroundType == BackgroundType::Gradient
-                ? L"Gradient"
-                : L"Theme background",
-            backgroundValue,
-            bodyFont_,
-            kTextSecondary,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-
-    RECT surfaceCard {
-        sectionLeft,
-        backgroundCard.bottom + Dips(8),
-        sectionRight,
-        contentPanel.bottom - Dips(12)
-    };
-    if (surfaceCard.bottom > surfaceCard.top + Dips(28))
-    {
-        FillRoundRect(hdc, surfaceCard, Dips(8), kInputBackground);
-        StrokeRoundRect(hdc, surfaceCard, Dips(8), kBorder);
-        RECT surfaceTitle = ShrinkRect(surfaceCard, Dips(12), 0);
-        surfaceTitle.bottom = surfaceTitle.top + Dips(25);
-        DrawTextLine(hdc, L"Interface surfaces", surfaceTitle, bodyFont_, kTextPrimary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        RECT surfaceValue = surfaceTitle;
-        surfaceValue.top = surfaceTitle.bottom - Dips(1);
-        surfaceValue.bottom = surfaceCard.bottom - Dips(4);
-        const std::wstring surfaceLabel = UiSurfaceStyleLabel() + L"  -  " +
-            std::to_wstring(appSettings_.appearance.uiSurfaceOpacity) + L"%";
-        DrawTextLine(hdc, surfaceLabel.c_str(), surfaceValue, bodyFont_, kTextSecondary, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    }
-    StrokeRoundRect(hdc, bounds, Dips(14), kBorder);
-}
-
-void ToolkitApp::SaveAndApplyAppearance(bool rebuildImage)
-{
-    ApplyPalette(appSettings_.theme, appSettings_.appearance);
-    ApplyUiSurfaceAppearance(appSettings_.appearance);
-    InvalidateToolCardCache();
-    InvalidateAppearanceBackgroundCache(rebuildImage);
-    SaveAppSettings();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void ToolkitApp::ApplyAppearancePreset(BackgroundPreset preset)
-{
-    AppearanceSettings& value = appSettings_.appearance;
-    value.preset = preset;
-    switch (preset)
-    {
-    case BackgroundPreset::Subtle: value.opacity = 30; value.blur = 8; value.darken = 42; value.tintStrength = 50; value.vignette = BackgroundVignette::Low; break;
-    case BackgroundPreset::Blurred: value.opacity = 42; value.blur = 24; value.darken = 48; value.tintStrength = 35; value.vignette = BackgroundVignette::Low; break;
-    case BackgroundPreset::DarkGlass: value.opacity = 45; value.blur = 30; value.darken = 65; value.tintStrength = 55; value.vignette = BackgroundVignette::Medium; break;
-    case BackgroundPreset::Cinematic: value.opacity = 58; value.blur = 12; value.darken = 55; value.tintStrength = 62; value.vignette = BackgroundVignette::High; break;
-    case BackgroundPreset::Vibrant: value.opacity = 72; value.blur = 3; value.darken = 25; value.tintStrength = 30; value.vignette = BackgroundVignette::Low; break;
-    case BackgroundPreset::Minimal: value.opacity = 16; value.blur = 2; value.darken = 36; value.tintStrength = 18; value.vignette = BackgroundVignette::Off; break;
-    }
-    RecalculateLayout();
-    SaveAndApplyAppearance(false);
-}
-
-void ToolkitApp::ResetAppearanceBackground()
-{
-    const std::wstring retainedImage = appSettings_.appearance.imageRelativePath;
-    const UiSurfaceStyle retainedSurfaceStyle = appSettings_.appearance.uiSurfaceStyle;
-    const int retainedSurfaceOpacity = appSettings_.appearance.uiSurfaceOpacity;
-    const bool retainedBorderEdgeGlow = appSettings_.appearance.borderEdgeGlowEnabled;
-    const bool retainedSmoothScrolling = appSettings_.appearance.smoothScrollingEnabled;
-    const bool retainedCustomHighlight = appSettings_.appearance.customHighlightColorEnabled;
-    const COLORREF retainedHighlight = appSettings_.appearance.highlightColor;
-    appSettings_.appearance = AppearanceSettings {};
-    appSettings_.appearance.imageRelativePath = retainedImage;
-    appSettings_.appearance.uiSurfaceStyle = retainedSurfaceStyle;
-    appSettings_.appearance.uiSurfaceOpacity = retainedSurfaceOpacity;
-    appSettings_.appearance.borderEdgeGlowEnabled = retainedBorderEdgeGlow;
-    appSettings_.appearance.smoothScrollingEnabled = retainedSmoothScrolling;
-    appSettings_.appearance.customHighlightColorEnabled = retainedCustomHighlight;
-    appSettings_.appearance.highlightColor = retainedHighlight;
-    appearanceStatusMessage_ = L"Background settings restored to defaults.";
-    RecalculateLayout();
-    SaveAndApplyAppearance(true);
-}
-
-void ToolkitApp::ResetAppearanceImageTransform()
-{
-    appSettings_.appearance.imageZoom = 100;
-    appSettings_.appearance.imageRotation = 0;
-    appSettings_.appearance.offsetX = 0;
-    appSettings_.appearance.offsetY = 0;
-    RecalculateLayout();
-    SaveAndApplyAppearance(false);
-}
-
-void ToolkitApp::ResetAppearance()
-{
-    if (MessageBoxW(hwnd_, L"Reset the theme and all background settings to their defaults?", L"Reset Appearance", MB_ICONQUESTION | MB_YESNO) != IDYES)
-    {
-        return;
-    }
-    appSettings_.theme = AppTheme::Dark;
-    appSettings_.appearance = AppearanceSettings {};
-    ApplyTheme();
-    appearanceStatusMessage_ = L"Appearance restored to defaults.";
-    RecalculateLayout();
-    SaveAndApplyAppearance(true);
-}
-
-void ToolkitApp::RemoveAppearanceBackgroundImage()
-{
-    appSettings_.appearance.imageRelativePath.clear();
-    appearanceSourceBitmap_.reset();
-    if (appSettings_.appearance.backgroundType == BackgroundType::CustomImage)
-    {
-        appSettings_.appearance.backgroundType = BackgroundType::Default;
-    }
-    appearanceStatusMessage_ = L"The selected background was removed. Imported files were kept in your local library.";
-    RecalculateLayout();
-    SaveAndApplyAppearance(true);
-}
-
-void ToolkitApp::ChooseAppearanceGradientColor(bool firstColor)
-{
-    CHOOSECOLORW chooser {};
-    COLORREF customColors[16] {};
-    chooser.lStructSize = sizeof(chooser);
-    chooser.hwndOwner = hwnd_;
-    chooser.lpCustColors = customColors;
-    chooser.rgbResult = firstColor ? appSettings_.appearance.gradientColor1 : appSettings_.appearance.gradientColor2;
-    chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
-    if (!ChooseColorW(&chooser))
-    {
-        return;
-    }
-    if (firstColor) appSettings_.appearance.gradientColor1 = chooser.rgbResult;
-    else appSettings_.appearance.gradientColor2 = chooser.rgbResult;
-    SaveAndApplyAppearance(false);
-}
-
-void ToolkitApp::ChooseAppearanceInterfaceColor()
-{
-    CloseDropdown();
-    CHOOSECOLORW chooser {};
-    static COLORREF customColors[16] {};
-    chooser.lStructSize = sizeof(chooser);
-    chooser.hwndOwner = hwnd_;
-    chooser.lpCustColors = customColors;
-    chooser.rgbResult = kAccent;
-    chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
-    if (!ChooseColorW(&chooser))
-    {
-        return;
-    }
-
-    AppearanceSettings& appearance = appSettings_.appearance;
-    appearance.highlightColor = chooser.rgbResult;
-    appearance.customHighlightColorEnabled = true;
-    appearanceStatusMessage_ = L"Highlight and border glow color updated.";
-    SaveAndApplyAppearance(false);
-}
-
-void ToolkitApp::ResetAppearanceInterfaceColors()
-{
-    AppearanceSettings& appearance = appSettings_.appearance;
-    if (!appearance.customHighlightColorEnabled)
-    {
-        return;
-    }
-
-    appearance.customHighlightColorEnabled = false;
-    appearanceStatusMessage_ = L"Highlight and border glow now follow the selected theme.";
-    SaveAndApplyAppearance(false);
 }
 
 void ToolkitApp::ChooseAppearanceBackgroundImage()
@@ -33011,178 +29799,7 @@ void ToolkitApp::ChooseAppearanceBackgroundImage()
     {
         return;
     }
-
-    const std::filesystem::path source(filePath);
-    std::wstring extension = source.extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
-    if (extension != L".png" && extension != L".jpg" && extension != L".jpeg" && extension != L".webp" && extension != L".bmp")
-    {
-        MessageBoxW(hwnd_, L"This image format is not supported.", L"Custom Background", MB_ICONWARNING | MB_OK);
-        return;
-    }
-
-    std::error_code error;
-    const auto fileSize = std::filesystem::file_size(source, error);
-    if (error || fileSize == 0 || fileSize > 250ULL * 1024ULL * 1024ULL)
-    {
-        MessageBoxW(hwnd_, L"This image could not be imported. Choose a valid image smaller than 250 MB.", L"Custom Background", MB_ICONWARNING | MB_OK);
-        return;
-    }
-    const std::filesystem::path destinationDirectory = AppearanceBackgroundsDirectory();
-    std::filesystem::create_directories(destinationDirectory, error);
-    if (error)
-    {
-        MessageBoxW(hwnd_, L"Rex's Toolkit could not create its local backgrounds folder.", L"Custom Background", MB_ICONWARNING | MB_OK);
-        return;
-    }
-
-    std::filesystem::path destination;
-    for (int index = 1; index <= 9999; ++index)
-    {
-        wchar_t name[64] {};
-        swprintf_s(name, L"custom_background_%03d%s", index, extension.c_str());
-        const std::filesystem::path candidate = destinationDirectory / name;
-        if (!std::filesystem::exists(candidate, error))
-        {
-            destination = candidate;
-            break;
-        }
-    }
-    if (destination.empty())
-    {
-        MessageBoxW(hwnd_, L"The local background library is full.", L"Custom Background", MB_ICONWARNING | MB_OK);
-        return;
-    }
-    std::filesystem::copy_file(source, destination, std::filesystem::copy_options::none, error);
-    if (error)
-    {
-        MessageBoxW(hwnd_, L"Rex's Toolkit could not copy this image into app data.", L"Custom Background", MB_ICONWARNING | MB_OK);
-        return;
-    }
-
-    appSettings_.appearance.imageRelativePath = (std::filesystem::path(L"backgrounds") / destination.filename()).wstring();
-    appSettings_.appearance.backgroundType = BackgroundType::CustomImage;
-    appSettings_.appearance.backgroundEnabled = true;
-    appSettings_.appearance.imageZoom = 100;
-    appSettings_.appearance.imageRotation = 0;
-    appSettings_.appearance.offsetX = 0;
-    appSettings_.appearance.offsetY = 0;
-    appearanceSourceReloadPending_ = true;
-    std::wstring loadError;
-    if (!LoadAppearanceSourceImage(loadError))
-    {
-        appSettings_.appearance.backgroundType = BackgroundType::Default;
-        appearanceStatusMessage_ = loadError;
-        MessageBoxW(hwnd_, loadError.c_str(), L"Custom Background", MB_ICONWARNING | MB_OK);
-    }
-    else
-    {
-        appearanceSourceReloadPending_ = false;
-    }
-    RecalculateLayout();
-    SaveAndApplyAppearance(false);
-}
-
-void ToolkitApp::UpdateAppearanceSliderFromPoint(POINT point)
-{
-    RECT track {};
-    int minimum = 0;
-    int maximum = 100;
-    int* target = nullptr;
-    AppearanceSettings& appearance = appSettings_.appearance;
-    switch (appearanceSliderDragging_)
-    {
-    case AppearanceSlider::Opacity: track = settingsBackgroundOpacityTrackRect_; target = &appearance.opacity; break;
-    case AppearanceSlider::Blur: track = settingsBackgroundBlurTrackRect_; target = &appearance.blur; maximum = 40; break;
-    case AppearanceSlider::Darken: track = settingsBackgroundDarkenTrackRect_; target = &appearance.darken; maximum = 90; break;
-    case AppearanceSlider::Tint: track = settingsBackgroundTintTrackRect_; target = &appearance.tintStrength; break;
-    case AppearanceSlider::GradientIntensity: track = settingsGradientIntensityTrackRect_; target = &appearance.gradientIntensity; break;
-    case AppearanceSlider::ImageZoom: track = settingsAppearanceImageZoomTrackRect_; target = &appearance.imageZoom; minimum = 25; maximum = 300; break;
-    case AppearanceSlider::ImageRotation: track = settingsAppearanceImageRotationTrackRect_; target = &appearance.imageRotation; minimum = -180; maximum = 180; break;
-    case AppearanceSlider::UiSurfaceOpacity: track = settingsUiSurfaceOpacityTrackRect_; target = &appearance.uiSurfaceOpacity; minimum = 35; maximum = 100; break;
-    case AppearanceSlider::None: return;
-    }
-    const int width = std::max(1L, track.right - track.left);
-    const int relative = std::clamp(point.x - track.left, 0L, static_cast<LONG>(width));
-    const int newValue = minimum + MulDiv(relative, maximum - minimum, width);
-    if (target && *target != newValue)
-    {
-        *target = newValue;
-        if (appearanceSliderDragging_ != AppearanceSlider::UiSurfaceOpacity)
-        {
-            appearancePreviewBackgroundCacheDirty_ = true;
-        }
-        RECT* thumb = nullptr;
-        switch (appearanceSliderDragging_)
-        {
-        case AppearanceSlider::Opacity: thumb = &settingsBackgroundOpacityThumbRect_; break;
-        case AppearanceSlider::Blur: thumb = &settingsBackgroundBlurThumbRect_; break;
-        case AppearanceSlider::Darken: thumb = &settingsBackgroundDarkenThumbRect_; break;
-        case AppearanceSlider::Tint: thumb = &settingsBackgroundTintThumbRect_; break;
-        case AppearanceSlider::GradientIntensity: thumb = &settingsGradientIntensityThumbRect_; break;
-        case AppearanceSlider::ImageZoom: thumb = &settingsAppearanceImageZoomThumbRect_; break;
-        case AppearanceSlider::ImageRotation: thumb = &settingsAppearanceImageRotationThumbRect_; break;
-        case AppearanceSlider::UiSurfaceOpacity: thumb = &settingsUiSurfaceOpacityThumbRect_; break;
-        case AppearanceSlider::None: break;
-        }
-        if (thumb)
-        {
-            const int center = track.left + MulDiv(newValue - minimum, track.right - track.left, maximum - minimum);
-            *thumb = { center - Dips(8), track.top - Dips(6), center + Dips(8), track.bottom + Dips(6) };
-        }
-        if (appearanceSliderDragging_ == AppearanceSlider::UiSurfaceOpacity)
-        {
-            ApplyUiSurfaceAppearance(appearance);
-        }
-        if (!appearancePreviewRedrawPending_)
-        {
-            appearancePreviewRedrawPending_ = true;
-            SetTimer(hwnd_, kAppearancePreviewTimerId, kAppearancePreviewRedrawMs, nullptr);
-        }
-    }
-}
-
-void ToolkitApp::ShowSettingsBackgroundTypeDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsBackgroundType, settingsBackgroundTypeButtonRect_,
-        { L"Default", L"Custom Image", L"Gradient" }, { 0, 1, 2 }, { true, true, true },
-        static_cast<int>(appSettings_.appearance.backgroundType));
-}
-
-void ToolkitApp::ShowSettingsBackgroundPresetDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsBackgroundPreset, settingsBackgroundPresetButtonRect_,
-        { L"Subtle", L"Blurred", L"Dark Glass", L"Cinematic", L"Vibrant", L"Minimal" },
-        { 0, 1, 2, 3, 4, 5 }, { true, true, true, true, true, true }, static_cast<int>(appSettings_.appearance.preset));
-}
-
-void ToolkitApp::ShowSettingsBackgroundScaleDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsBackgroundScale, settingsBackgroundScaleButtonRect_,
-        { L"Cover", L"Contain", L"Stretch", L"Tile", L"Original Size" }, { 0, 1, 2, 3, 4 },
-        { true, true, true, true, true }, static_cast<int>(appSettings_.appearance.scaleMode));
-}
-
-void ToolkitApp::ShowSettingsBackgroundPositionDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsBackgroundPosition, settingsBackgroundPositionButtonRect_,
-        { L"Center", L"Top", L"Bottom", L"Left", L"Right", L"Top Left", L"Top Right", L"Bottom Left", L"Bottom Right", L"Custom" },
-        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { true, true, true, true, true, true, true, true, true, true },
-        static_cast<int>(appSettings_.appearance.position));
-}
-
-void ToolkitApp::ShowSettingsBackgroundVignetteDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsBackgroundVignette, settingsBackgroundVignetteButtonRect_,
-        { L"Off", L"Low", L"Medium", L"High" }, { 0, 1, 2, 3 }, { true, true, true, true },
-        static_cast<int>(appSettings_.appearance.vignette));
-}
-
-void ToolkitApp::ShowSettingsGradientDirectionDropdown()
-{
-    OpenDropdown(DropdownKind::SettingsGradientDirection, settingsGradientDirectionButtonRect_,
-        { L"Top to Bottom", L"Left to Right", L"Diagonal", L"Radial" }, { 0, 1, 2, 3 }, { true, true, true, true },
-        static_cast<int>(appSettings_.appearance.gradientDirection));
+    SelectWallpaper(filePath);
 }
 
 std::wstring ToolkitApp::SmartTransferExpirationLabel() const
@@ -33281,10 +29898,15 @@ void ToolkitApp::RefreshThemedEditContextMenus()
 
 void ToolkitApp::ApplyTheme()
 {
+    materialTiles_={};
+    const auto previousIconTint = kTextPrimary;
     ApplyPalette(appSettings_.theme, appSettings_.appearance);
     ApplyUiSurfaceAppearance(appSettings_.appearance);
-    InvalidateAppearanceBackgroundCache(false);
-    RefreshTintedIconResources();
+    if (kTextPrimary != previousIconTint)
+    {
+        for (auto& icon : previewIcons_) icon.reset();
+        RefreshTintedIconResources();
+    }
     if (editBackgroundBrush_)
     {
         DeleteObject(editBackgroundBrush_);

@@ -1,8 +1,12 @@
 #pragma once
 
+#include "MediaAuthentication.h"
+
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
+#include <list>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -119,6 +123,8 @@ struct MediaDownloadJob
     std::wstring speed;
     std::wstring eta;
     std::wstring errorMessage;
+    MediaAuthentication authentication;
+    MediaAuthenticationError authenticationError = MediaAuthenticationError::None;
 };
 
 struct ProcessResult
@@ -149,23 +155,46 @@ class ProcessRunner
 public:
     using OutputCallback = std::function<void(const std::wstring&)>;
 
+    // A streaming caller gets every chunk and a bounded diagnostic tail.
+    // Callers without a callback receive complete metadata or probe output.
+    static constexpr size_t DiagnosticLimit = 64 * 1024;
     ProcessResult Run(
         const std::filesystem::path& executable,
         const std::vector<std::wstring>& arguments,
         const std::atomic_bool& cancelRequested,
         const OutputCallback& outputCallback) const;
+
+    std::wstring SelectH264Encoder(const ExternalToolStatus& tools, const std::atomic_bool& cancelRequested) const;
+    static void InvalidateH264Encoder(const ExternalToolStatus& tools, const std::wstring& failedEncoder);
 };
 
 class MediaMetadataService
 {
 public:
+    using Clock = std::chrono::steady_clock;
+    explicit MediaMetadataService(Clock::duration lifetime = std::chrono::minutes(5)) : lifetime_(lifetime) {}
+    void ClearCache() const;
+    void Invalidate(const std::wstring& url) const;
+
     std::optional<MediaDownloadJob> Analyze(
         const std::wstring& url,
         const ExternalToolStatus& tools,
         const std::atomic_bool& cancelRequested,
-        std::wstring& errorMessage) const;
+        std::wstring& errorMessage,
+        const MediaAuthentication& authentication,
+        MediaAuthenticationError& authenticationError) const;
 
 private:
+    struct CachedMetadata
+    {
+        MediaDownloadJob job;
+        Clock::time_point expires;
+        std::filesystem::path extractor;
+        std::filesystem::file_time_type modified;
+    };
+    Clock::duration lifetime_;
+    mutable std::mutex cacheMutex_;
+    mutable std::list<CachedMetadata> cache_;
     ProcessRunner processRunner_;
 };
 
@@ -175,10 +204,13 @@ public:
     using ProgressCallback = std::function<void(const MediaDownloadJob&)>;
 
     ExternalToolStatus CheckExternalTools() const;
+    void ClearAnalysisCache() const { metadataService_.ClearCache(); }
     std::optional<MediaDownloadJob> Analyze(
         const std::wstring& url,
         const std::atomic_bool& cancelRequested,
-        std::wstring& errorMessage) const;
+        std::wstring& errorMessage,
+        const MediaAuthentication& authentication,
+        MediaAuthenticationError& authenticationError) const;
     MediaDownloadJob AnalyzeMusic(
         MediaDownloadJob job,
         const std::atomic_bool& cancelRequested,
@@ -188,6 +220,12 @@ public:
         const MediaDownloadOptions& options,
         const std::atomic_bool& cancelRequested,
         const ProgressCallback& progressCallback) const;
+    MediaDownloadJob Download(
+        MediaDownloadJob job,
+        const MediaDownloadOptions& options,
+        const std::atomic_bool& cancelRequested,
+        const ProgressCallback& progressCallback,
+        const ExternalToolStatus& tools) const;
 
     static std::wstring FormatLabel(MediaOutputFormat format);
     static std::wstring Mp4QualityLabel(Mp4Quality quality);
@@ -197,14 +235,7 @@ public:
     static std::wstring SanitizeFileName(const std::wstring& value);
 
 private:
-    std::wstring SelectAutomaticH264Encoder(
-        const ExternalToolStatus& tools,
-        const std::atomic_bool& cancelRequested) const;
-
     ExternalToolService externalToolService_;
     MediaMetadataService metadataService_;
     ProcessRunner processRunner_;
-    mutable std::mutex encoderCacheMutex_;
-    mutable bool automaticEncoderCached_ = false;
-    mutable std::wstring automaticEncoder_ = L"libx264";
 };

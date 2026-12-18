@@ -452,55 +452,8 @@ std::wstring VideoCompressionService::SelectAvailableEncoder(
     VideoEncoderMode mode,
     const std::atomic_bool& cancelRequested) const
 {
-    if (mode == VideoEncoderMode::Cpu)
-    {
-        return L"libx264";
-    }
-    {
-        std::lock_guard<std::mutex> lock(encoderCacheMutex_);
-        if (automaticEncoderCached_)
-        {
-            return automaticEncoder_;
-        }
-    }
-
-    const ExternalToolStatus tools = CheckExternalTools();
-    if (!tools.ffmpegFound || cancelRequested.load())
-    {
-        return L"libx264";
-    }
-
-    std::wstring selected = L"libx264";
-    for (const std::wstring& candidate : { L"h264_nvenc", L"h264_qsv", L"h264_amf" })
-    {
-        const std::vector<std::wstring> testArguments {
-            L"-hide_banner", L"-loglevel", L"error",
-            L"-f", L"lavfi", L"-i", L"color=c=black:s=256x256:d=0.1",
-            L"-frames:v", L"1", L"-an", L"-c:v", candidate,
-            L"-f", L"null", L"NUL"
-        };
-        const ProcessResult test = processRunner_.Run(
-            tools.ffmpegPath,
-            testArguments,
-            cancelRequested,
-            {});
-        if (test.cancelled || cancelRequested.load())
-        {
-            return L"libx264";
-        }
-        if (test.exitCode == 0)
-        {
-            selected = candidate;
-            break;
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(encoderCacheMutex_);
-        automaticEncoder_ = selected;
-        automaticEncoderCached_ = true;
-    }
-    return selected;
+    if (mode == VideoEncoderMode::Cpu || cancelRequested.load()) return L"libx264";
+    return processRunner_.SelectH264Encoder(CheckExternalTools(), cancelRequested);
 }
 
 VideoAnalysis VideoCompressionService::Analyze(
@@ -777,7 +730,8 @@ VideoCompressionResult VideoCompressionService::Compress(
         return finalResult;
     }
 
-    std::wstring selectedEncoder = SelectAvailableEncoder(options.encoderMode, cancelRequested);
+    std::wstring selectedEncoder = options.encoderMode == VideoEncoderMode::Cpu
+        ? L"libx264" : processRunner_.SelectH264Encoder(tools, cancelRequested);
     if (options.encoderMode == VideoEncoderMode::AutomaticGpu && selectedEncoder == L"libx264")
     {
         finalResult.plan.warnings.push_back(L"No compatible GPU encoder was available, so this job used the CPU.");
@@ -967,6 +921,7 @@ VideoCompressionResult VideoCompressionService::Compress(
         {
             if (finalResult.plan.hardwareEncoding && !gpuFallbackAttempted)
             {
+                ProcessRunner::InvalidateH264Encoder(tools, selectedEncoder);
                 gpuFallbackAttempted = true;
                 selectedEncoder = L"libx264";
                 finalResult.plan.encoderName = selectedEncoder;

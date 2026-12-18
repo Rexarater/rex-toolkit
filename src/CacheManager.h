@@ -42,5 +42,5 @@ public:
     static CacheMaintenanceReport PruneDirectory(
         const std::filesystem::path& directory,
         const CachePrunePolicy& policy);
-    static CacheMaintenanceReport PerformStartupMaintenance();
+    static CacheMaintenanceReport PerformStartupMaintenance(const std::filesystem::path& appDirectory = {});
 };

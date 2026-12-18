@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -210,7 +209,4 @@ private:
     ExternalToolService externalToolService_;
     ProcessRunner processRunner_;
     VideoCompressionPlanner planner_;
-    mutable std::mutex encoderCacheMutex_;
-    mutable bool automaticEncoderCached_ = false;
-    mutable std::wstring automaticEncoder_ = L"libx264";
 };

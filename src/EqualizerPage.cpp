@@ -183,7 +183,7 @@ std::optional<std::filesystem::path> SavePath(HWND owner)
     dialog.hwndOwner = owner;
     dialog.lpstrFile = path;
     dialog.nMaxFile = static_cast<DWORD>(std::size(path));
-    dialog.lpstrFilter = L"Rex Equalizer profile (*.rexeq)\0*.rexeq\0All files (*.*)\0*.*\0\0";
+    dialog.lpstrFilter = L"Equalizer profile (*.rexeq)\0*.rexeq\0All files (*.*)\0*.*\0\0";
     dialog.lpstrDefExt = L"rexeq";
     dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&dialog)) return std::nullopt;
@@ -224,6 +224,7 @@ public:
     HWND WindowHandle() const { return window_; }
 
     bool IsInitialized() const { return initialized_; }
+    bool IsBusy() const { return busy_; }
     bool IsEnabled() const { return initialized_ && service_.CurrentDeviceSettings().enabled; }
     bool TrayControlsEnabled() const { return initialized_ && service_.Settings().trayControlsEnabled; }
     bool RememberPerDevice() const { return initialized_ && service_.Settings().rememberPerDevice; }
@@ -235,6 +236,11 @@ public:
     std::wstring CurrentOutputName() const;
     std::wstring CurrentHeadphoneName() const;
     std::wstring HeadphoneDatabaseVersion() const;
+    std::wstring BackendState() const
+    {
+        return initialized_ ? rex::equalizer::EqualizerService::BackendAvailabilityText(
+            service_.CurrentBackendStatus().availability) : L"Unavailable";
+    }
 
     void ToggleEnabled();
     void SelectPreset(const std::wstring& id);
@@ -244,6 +250,15 @@ public:
     void SetPreventClipping(bool value);
     void SetTrayControlsEnabled(bool value);
     void SetShowTechnicalControls(bool value);
+    void SavePreference()
+    {
+        std::wstring error;
+        if (!service_.Save(error))
+        {
+            if (error.empty()) error=L"Could not save the Equalizer preference. The change may only last for this session.";
+            MessageBoxW(GetAncestor(window_,GA_ROOT),error.c_str(),L"Equalizer settings",MB_ICONWARNING);
+        }
+    }
     void OpenAdvanced(bool diagnostics);
     void BeginBackendSetup();
     void BeginProfileUpdate();
@@ -441,6 +456,7 @@ void EqualizerPage::SetBetaFeaturesEnabled(bool enabled) { impl_->SetBetaFeature
 void EqualizerPage::SetBackgroundPainter(std::function<void(HDC, const RECT&)> painter) { impl_->SetBackgroundPainter(std::move(painter)); }
 HWND EqualizerPage::WindowHandle() const { return impl_->WindowHandle(); }
 bool EqualizerPage::IsInitialized() const { return impl_->IsInitialized(); }
+bool EqualizerPage::IsBusy() const { return impl_->IsBusy(); }
 bool EqualizerPage::IsEnabled() const { return impl_->IsEnabled(); }
 bool EqualizerPage::TrayControlsEnabled() const { return impl_->TrayControlsEnabled(); }
 bool EqualizerPage::RememberPerDevice() const { return impl_->RememberPerDevice(); }
@@ -452,6 +468,7 @@ std::wstring EqualizerPage::CurrentPresetId() const { return impl_->CurrentPrese
 std::wstring EqualizerPage::CurrentOutputName() const { return impl_->CurrentOutputName(); }
 std::wstring EqualizerPage::CurrentHeadphoneName() const { return impl_->CurrentHeadphoneName(); }
 std::wstring EqualizerPage::HeadphoneDatabaseVersion() const { return impl_->HeadphoneDatabaseVersion(); }
+std::wstring EqualizerPage::BackendState() const { return impl_->BackendState(); }
 void EqualizerPage::ToggleEnabled() { impl_->ToggleEnabled(); }
 void EqualizerPage::SelectPreset(const std::wstring& id) { impl_->SelectPreset(id); }
 void EqualizerPage::SetRememberPerDevice(bool value) { impl_->SetRememberPerDevice(value); }
@@ -1439,7 +1456,7 @@ void EqualizerPage::Impl::CommitNumericEdit()
 
 void EqualizerPage::Impl::ImportProfile()
 {
-    const auto path = OpenPath(window_, L"Rex Equalizer profile (*.rexeq)\0*.rexeq\0All files (*.*)\0*.*\0\0");
+    const auto path = OpenPath(window_, L"Equalizer profile (*.rexeq)\0*.rexeq\0All files (*.*)\0*.*\0\0");
     if (!path) return;
     std::wstring errorMessage;
     if (!service_.ImportProfile(*path, errorMessage)) ShowMessage(errorMessage, true);
@@ -2298,13 +2315,13 @@ void EqualizerPage::Impl::BeginBackendSetup()
             L"Rex's Toolkit includes the official Equalizer APO " + package.version +
             L" system audio engine.\n\n"
             L"Set up on:\n" + output->name + L"\n\n"
-            L"Rex will:\n"
+            L"Setup will make these changes\n"
             L"- ask Windows for administrator approval\n"
             L"- silently install the verified bundled engine\n"
             L"- enable it for this output without changing outputs already configured\n"
             L"- run Equalizer APO's compatibility check\n"
-            L"- add one isolated Rex configuration with a one-time backup\n\n"
-            L"If Rex cannot match this output exactly, the official Device Selector "
+            L"- add a separate Equalizer configuration with a one-time backup\n\n"
+            L"If Rex's Toolkit cannot match this output exactly, the official Device Selector "
             L"will stay open for manual confirmation. Windows Audio may restart, or "
             L"Windows may request a computer restart. Audio and device data stay on "
             L"this PC. Continue?";
@@ -2338,7 +2355,7 @@ void EqualizerPage::Impl::BeginBackendSetup()
         const std::wstring prompt =
             L"Rex's Toolkit will enable the system audio engine for:\n\n" +
             output->name +
-            L"\n\nRex will select this output automatically and preserve any outputs "
+            L"\n\nRex's Toolkit will select this output automatically and preserve any outputs "
             L"already configured. If the device cannot be matched exactly, Equalizer "
             L"APO's official Device Selector will stay open for manual confirmation. "
             L"Continue?";
@@ -2381,7 +2398,7 @@ void EqualizerPage::Impl::BeginBackendSetup()
                 ShowMessage(errorMessage.empty() ? L"Equalizer setup was not completed." : errorMessage, true);
                 return;
             }
-            BeginSetupWorker(process, L"Finishing the isolated Rex Equalizer configuration...");
+            BeginSetupWorker(process, L"Finishing the isolated Equalizer configuration...");
             return;
         }
 
@@ -2650,7 +2667,7 @@ void EqualizerPage::Impl::CompleteWorker()
         else if (status.availability == rex::equalizer::BackendAvailability::DeviceNotConfigured)
         {
             ShowMessage(
-                L"Rex could not confirm automatic output selection. Choose Select output "
+                L"Rex's Toolkit could not confirm automatic output selection. Choose Select output "
                 L"again; the official selector will remain open if manual confirmation is needed.", true);
         }
         else if (status.availability == rex::equalizer::BackendAvailability::ToolkitIncludeMissing)
@@ -3443,14 +3460,14 @@ void EqualizerPage::Impl::SetRememberPerDevice(bool value)
     service_.SetRememberPerDevice(value);
     SyncHeadphoneEditFromSelection();
     ApplyNow();
+    if (statusError_ && !visible_) MessageBoxW(GetAncestor(window_,GA_ROOT),statusMessage_.c_str(),L"Equalizer settings",MB_ICONWARNING);
 }
 
 void EqualizerPage::Impl::SetAutomaticallyApplyDeviceProfile(bool value)
 {
     if (!initialized_) return;
     service_.SetAutomaticallyApplyDeviceProfile(value);
-    std::wstring ignored;
-    service_.Save(ignored);
+    SavePreference();
     UpdateDeviceTimer();
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -3459,8 +3476,7 @@ void EqualizerPage::Impl::SetEnableOnStartup(bool value)
 {
     if (!initialized_) return;
     service_.SetEnableOnStartup(value);
-    std::wstring ignored;
-    service_.Save(ignored);
+    SavePreference();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -3471,14 +3487,14 @@ void EqualizerPage::Impl::SetPreventClipping(bool value)
     rex::ui::SetSwitchTarget(preampSwitch_, value, preampSwitch_.bounds);
     SetTimer(window_, kSwitchTimerId, 16, nullptr);
     ApplyNow();
+    if (statusError_ && !visible_) MessageBoxW(GetAncestor(window_,GA_ROOT),statusMessage_.c_str(),L"Equalizer settings",MB_ICONWARNING);
 }
 
 void EqualizerPage::Impl::SetTrayControlsEnabled(bool value)
 {
     if (!initialized_) return;
     service_.SetTrayControlsEnabled(value);
-    std::wstring ignored;
-    service_.Save(ignored);
+    SavePreference();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -3487,8 +3503,7 @@ void EqualizerPage::Impl::SetShowTechnicalControls(bool value)
     if (!initialized_) return;
     service_.SetShowTechnicalControls(value);
     if (!value) diagnosticsOpen_ = false;
-    std::wstring ignored;
-    service_.Save(ignored);
+    SavePreference();
     Layout();
     ClampScroll();
     UpdateChildBounds();

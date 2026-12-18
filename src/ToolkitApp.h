@@ -1,14 +1,21 @@
 #pragma once
+#include "SettingsCore.h"
+#include "AppearanceModel.h"
+#include <future>
 
 #include "AnimeTrackerService.h"
+#include "AutomationInputs.h"
 #include "EqualizerPage.h"
+#include "FavoriteGrid.h"
 #include "FileConversionService.h"
 #include "MacroRecorderService.h"
 #include "MediaEditorPage.h"
 #include "MediaDownloadService.h"
 #include "ReminderService.h"
+#include "SecurityPage.h"
 #include "SmartFileTransferService.h"
 #include "UpdateChecker.h"
+#include "UpdateInstaller.h"
 #include "UiComponents.h"
 #include "VideoCompressionService.h"
 
@@ -49,7 +56,8 @@ enum class ToolKind
     SmartFileTransfer,
     MacroRecorder,
     VideoCompressor,
-    MediaEditor
+    MediaEditor,
+    Security
 };
 
 enum class OutputMouseButton
@@ -99,15 +107,7 @@ enum class DropdownKind
     ReminderAlert,
     ReminderSnooze,
     ReminderAmPm,
-    SettingsStartPage,
-    SettingsClockFormat,
-    SettingsTheme,
-    SettingsBackgroundType,
-    SettingsBackgroundPreset,
-    SettingsBackgroundScale,
-    SettingsBackgroundPosition,
-    SettingsBackgroundVignette,
-    SettingsGradientDirection,
+    SettingsChoice,
     SmartTransferExpiration,
     MacroMouseMode,
     MacroCaptureRate,
@@ -157,9 +157,10 @@ enum class MacroRecorderTab
 enum class SettingsSection
 {
     General,
-    Equalizer,
-    MacroRecorder,
     Appearance,
+    Notifications,
+    Windows,
+    Data,
     Updates,
     About
 };
@@ -175,132 +176,6 @@ enum class DefaultStartPage
 {
     Favorites,
     AllTools
-};
-
-enum class ClockFormat
-{
-    MonthDay24,
-    MonthDay12,
-    Iso24,
-    Friendly12
-};
-
-enum class AppTheme
-{
-    Dark,
-    Light,
-    Midnight,
-    Forest,
-    Rose,
-    HighContrast
-};
-
-enum class BackgroundType
-{
-    Default,
-    CustomImage,
-    Gradient
-};
-
-enum class BackgroundScaleMode
-{
-    Cover,
-    Contain,
-    Stretch,
-    Tile,
-    Original
-};
-
-enum class BackgroundPosition
-{
-    Center,
-    Top,
-    Bottom,
-    Left,
-    Right,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-    Custom
-};
-
-enum class BackgroundVignette
-{
-    Off,
-    Low,
-    Medium,
-    High
-};
-
-enum class BackgroundPreset
-{
-    Subtle,
-    Blurred,
-    DarkGlass,
-    Cinematic,
-    Vibrant,
-    Minimal
-};
-
-enum class GradientDirection
-{
-    TopToBottom,
-    LeftToRight,
-    Diagonal,
-    Radial
-};
-
-enum class UiSurfaceStyle
-{
-    Solid,
-    Translucent,
-    Glass
-};
-
-enum class AppearanceSlider
-{
-    None,
-    Opacity,
-    Blur,
-    Darken,
-    Tint,
-    GradientIntensity,
-    ImageZoom,
-    ImageRotation,
-    UiSurfaceOpacity
-};
-
-struct AppearanceSettings
-{
-    BackgroundType backgroundType = BackgroundType::Default;
-    bool backgroundEnabled = true;
-    std::wstring imageRelativePath;
-    int opacity = 30;
-    int blur = 12;
-    int darken = 45;
-    int tintStrength = 50;
-    bool blendWithTheme = true;
-    BackgroundScaleMode scaleMode = BackgroundScaleMode::Cover;
-    BackgroundPosition position = BackgroundPosition::Center;
-    int offsetX = 0;
-    int offsetY = 0;
-    int imageZoom = 100;
-    int imageRotation = 0;
-    BackgroundVignette vignette = BackgroundVignette::Low;
-    BackgroundPreset preset = BackgroundPreset::Subtle;
-    bool protectReadability = true;
-    COLORREF gradientColor1 = RGB(23, 54, 99);
-    COLORREF gradientColor2 = RGB(18, 20, 28);
-    GradientDirection gradientDirection = GradientDirection::Diagonal;
-    int gradientIntensity = 80;
-    bool gradientBlendWithTheme = true;
-    UiSurfaceStyle uiSurfaceStyle = UiSurfaceStyle::Solid;
-    int uiSurfaceOpacity = 100;
-    bool customHighlightColorEnabled = false;
-    COLORREF highlightColor = RGB(83, 147, 245);
-    bool borderEdgeGlowEnabled = true;
-    bool smoothScrollingEnabled = true;
 };
 
 struct ToolDefinition
@@ -331,8 +206,10 @@ struct AutoClickerState
 
 struct AppSettings
 {
+    rex::settings::Preferences global;
     std::filesystem::path defaultOutputFolder;
     DefaultStartPage startPage = DefaultStartPage::Favorites;
+    int toolGridColumns = rex::ui::kDefaultToolGridColumns;
     ClockFormat clockFormat = ClockFormat::MonthDay24;
     AppTheme theme = AppTheme::Dark;
     AppearanceSettings appearance;
@@ -342,8 +219,9 @@ struct AppSettings
     bool smartTransferWebRtcFallback = true;
     bool smartTransferWebRtcDiagnostics = false;
     std::wstring smartTransferStunServers = L"stun:stun.l.google.com:19302";
-    bool mediaEditorExplorerIntegration = true;
-    long long updateNotificationDismissedUntil = 0;
+    bool mediaEditorExplorerIntegration = false;
+    UpdateDismissal updateDismissal;
+    std::wstring lastSeenVersion;
 };
 
 class ToolkitApp
@@ -355,7 +233,7 @@ public:
         bool restoreExisting = true,
         const std::filesystem::path& editPath = {});
 
-    int Run(int showCommand);
+    int Run(int showCommand, const std::wstring& updateToken = {});
     void SetStartMinimizedToTray(bool value);
 
     void SetPendingEditPath(std::filesystem::path path);
@@ -394,7 +272,6 @@ private:
     static LRESULT CALLBACK MacroOverlayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
-    static VOID CALLBACK ClockTimerCallback(PVOID context, BOOLEAN timerOrWaitFired);
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMacroOverlayMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
@@ -414,8 +291,10 @@ private:
     void LoadWindowSettings();
     void SaveWindowSettings() const;
     void LoadAppSettings();
-    void SaveAppSettings() const;
-    void ApplyStartupRegistration();
+    bool SaveAppSettings() const;
+    bool CommitSettings(const AppSettings& previous);
+    mutable std::string loadedPreferences_;
+    mutable bool settingsReadOnly_ = false;
     bool SetStartWithWindowsRegistration(bool enabled, std::wstring& errorMessage) const;
     std::filesystem::path AppExecutablePath() const;
     std::wstring StartupLaunchCommand() const;
@@ -442,6 +321,7 @@ private:
     void UpdateScrollBarThumbForOffset(int offset);
     void PaintScrollBar(HDC hdc);
     bool IsScrollBarVisible() const;
+    void SaveToolGridScroll();
     void SelectPage(Page page);
     void OpenTool(ToolKind tool);
     void Paint(HDC hdc, const RECT& paintRect);
@@ -508,6 +388,10 @@ private:
     void PaintReminderCalendar(HDC hdc);
     void PaintFavoriteStar(HDC hdc, const RECT& bounds, bool favorite, COLORREF activeColor);
     void PaintAutoClicker(HDC hdc);
+    void PaintToolInfoButton(HDC hdc, const RECT& bounds);
+    void PaintToolHelpOverlay(HDC hdc);
+    void OpenToolHelp(ToolKind tool);
+    void CloseToolHelp();
     void PaintFileConverter(HDC hdc);
     void PaintMediaDownloader(HDC hdc);
     void PaintAnimeTracker(HDC hdc);
@@ -523,7 +407,51 @@ private:
     void PaintSettings(HDC hdc);
     void PaintReminderBanner(HDC hdc);
     void PaintUpdateBanner(HDC hdc);
-    void PaintSettingsSectionTab(HDC hdc, const RECT& bounds, const wchar_t* label, SettingsSection section);
+    using Source = rex::settings::Source;
+    struct SettingItem
+    {
+        RECT bounds;
+        std::wstring name;
+        bool enabled;
+        std::function<void()> activate;
+        std::function<void(int)> adjust;
+        bool scrolls=false;
+        std::optional<bool> checked;
+    };
+    std::vector<SettingItem> settingsItems_;
+    std::vector<HWND> settingsButtons_;
+    void SyncSettingsButtons();
+    int settingsFocus_ = -1;
+    bool equalizerSettingsOpen_ = false, shortcutActive_ = false;
+    bool notificationHistoryOpen_ = false;
+    bool startupActive_ = false, startupMismatch_ = false, explorerActive_ = false;
+    bool explorerPartial_ = false;
+    std::array<int,2> linkState_{};
+    std::wstring measuredSummary_;
+    uintmax_t measuredSize_=0;
+    std::wstring storageSummary_, audioEngineState_, databaseVersion_;
+    ReleaseNotes installedNotes_;
+    std::thread storageWorker_;
+    bool measuringStorage_ = false;
+    std::uintmax_t removableSize_ = 0;
+    rex::settings::History notificationHistory_;
+    Source balloonSource_ = Source::Test;
+    int LayoutPreferences(HDC dc = nullptr);
+    void ReadIntegrations();
+    void ChangeOutputFolder(const std::filesystem::path& folder);
+    void ManagePortable(int operation);
+    void MeasureStorage(bool clean);
+    void OpenPreferences(SettingsSection section);
+    void ToggleToolPreferences();
+    bool SettingsKey(WPARAM key);
+    void ChooseSetting(int index);
+    void ScrollSettingChoices(int first);
+    bool ConfirmExit();
+    void OpenNotice(Source source);
+    bool Notify(Source source, const std::wstring& title = {}, const std::wstring& body = {}, bool urgent = false);
+    void FlushNotices();
+    void ShowSettingsText(const std::wstring& title,const std::wstring& text);
+    std::wstring Diagnostics() const;
     void PaintProgressBar(HDC hdc, const RECT& bounds, double progress);
     void PaintButton(HDC hdc, const RECT& bounds, const wchar_t* label, bool primary, bool active = false, bool enabled = true);
     void PaintBackButton(HDC hdc, const RECT& bounds);
@@ -604,6 +532,7 @@ private:
     void LayoutMacroOverlay(HWND hwnd);
     void InvalidateMacroOverlay();
     void ApplyTitleBarTheme(HWND hwnd);
+    rex::MacroShortcuts CurrentMacroShortcuts() const;
     void RegisterMacroHotkeys();
     void UnregisterMacroHotkeys();
     void BeginMacroHotkeyBinding(int hotkeyId);
@@ -675,47 +604,68 @@ private:
     std::wstring VideoCompressorSettingsFilePath() const;
     void BrowseMediaOutputFolder();
     void BrowseDefaultOutputFolder();
-    void AnalyzeMediaUrl();
+    void AnalyzeMediaUrl(bool authenticationRetry = false);
+    void MaybeRetryMediaAuthentication(bool wasAnalyzing, bool wasDownloading);
     void StartMediaMusicAnalysis();
     void StartMediaDownload();
     void CancelMediaDownload();
     void FinishMediaThread();
     void ApplyMediaJobUpdate(const MediaDownloadJob& job);
     void StartUpdateCheck(bool silent = false);
+    void CheckWhatsNew();
     void FinishUpdateThread();
     void ApplyUpdateCheckResult(const UpdateCheckResult& result);
-    void StartUpdateInstall();
-    std::wstring ResolveUpdatePackageUrl() const;
-    bool DownloadUpdatePackage(const std::wstring& downloadUrl, std::filesystem::path& packagePath, std::wstring& errorMessage) const;
-    bool CreateAndLaunchUpdateInstaller(const std::filesystem::path& packagePath, std::wstring& errorMessage) const;
+    void HandleUpdateAction();
+    void FinishUpdatePreparation();
+    void RefreshUpdateProgress();
+    void RestartForUpdate();
+    void CancelUpdate();
+    const wchar_t* UpdateRestartBlocker() const;
+    const wchar_t* UpdateButtonLabel() const;
     void ShowMediaFormatDropdown();
     void ShowMediaQualityDropdown();
-    void ShowSettingsStartPageDropdown();
-    void ShowSettingsClockFormatDropdown();
-    void ShowSettingsThemeDropdown();
-    void ShowSettingsBackgroundTypeDropdown();
-    void ShowSettingsBackgroundPresetDropdown();
-    void ShowSettingsBackgroundScaleDropdown();
-    void ShowSettingsBackgroundPositionDropdown();
-    void ShowSettingsBackgroundVignetteDropdown();
-    void ShowSettingsGradientDirectionDropdown();
-    void ChooseAppearanceBackgroundImage();
-    void RemoveAppearanceBackgroundImage();
-    void ChooseAppearanceGradientColor(bool firstColor);
-    void ChooseAppearanceInterfaceColor();
-    void ResetAppearanceInterfaceColors();
-    void ApplyAppearancePreset(BackgroundPreset preset);
-    void ResetAppearanceBackground();
-    void ResetAppearance();
+    using Look = rex::studio::Look;
+    Look CurrentLook() const;
+    void SetLook(const Look&);
+    void CommitLook(Look next, int historyStep=0);
+    void PreviewPreset(int index);
+    void ApplyLook(const Look& previous);
+    void SyncWindowsTheme();
+    void ConfigureClock(bool visible);
+    void ScaleFonts(UINT effective);
+    UINT EffectiveDpi(UINT monitor) const;
+    bool SmoothScrolling() const;
+    bool EdgeLighting() const;
+    void LoadStudioLibrary();
+    void PresetAction(int action, int index=-1);
+    void SelectWallpaper(std::filesystem::path file={});
+    void StudioColor(int target, bool hex);
+    void LayoutPreview(HDC dc, RECT bounds, const Look&, bool miniature, int presetIndex=-1);
+    int LayoutStudio(HDC dc, int x, int right, int y, HFONT detail, HFONT medium);
+    void DraftLook();
+    void FinishLook();
+    void StartAdjustment(POINT point);
     void UpdateAppearanceSliderFromPoint(POINT point);
-    void SaveAndApplyAppearance(bool rebuildImage = true);
+    void CompleteWallpaper();
+    void InstallWallpaper(std::unique_ptr<Gdiplus::Bitmap> image);
+    void ChooseAppearanceBackgroundImage();
     void InvalidateAppearanceBackgroundCache(bool reloadSource = false);
     void EnsureAppearanceBackgroundCache();
     void ReleaseAppearanceBackgroundNativeCache();
     void PaintAppBackground(HDC hdc);
-    void PaintAppearancePreview(HDC hdc, const RECT& bounds);
-    void ResetAppearanceImageTransform();
-    bool LoadAppearanceSourceImage(std::wstring& errorMessage);
+    struct Picture {
+        std::unique_ptr<Gdiplus::Bitmap> full, draft;
+        std::wstring status;
+        SIZE original{};
+    };
+    static bool DecodePicture(const std::filesystem::path& path, Picture& result);
+    void UsePicture(Picture& picture);
+    void RunAssetJob(std::function<bool()> work,std::function<void(bool)> complete);
+    void FinishAssetJob();
+    void SaveStudioLibrary(std::vector<rex::studio::Preset> entries);
+    std::future<bool> assetJob_;
+    unsigned appearanceRevision_=0;
+    std::function<void(bool)> assetComplete_;
     std::filesystem::path AppearanceBackgroundsDirectory() const;
     std::filesystem::path AppearanceImagePath() const;
     void LoadRemindersData();
@@ -731,7 +681,6 @@ private:
     void DeleteReminderAt(size_t index);
     void SnoozeReminderAt(size_t index, int minutes);
     void SnoozeReminderAlert(int minutes);
-    void DismissReminderBanner();
     void ViewReminderFromBanner();
     void UpdateReminderBanner();
     void HandleReminderDueNowNotification();
@@ -828,6 +777,7 @@ private:
     void UpdateEqualizerPage();
     bool HandleDropdownClick(POINT point);
     RECT ButtonRectAtPoint(POINT point) const;
+    RECT ButtonRepaintBounds(const RECT& button) const;
     void UpdateButtonHover(POINT point);
     bool IsPointOverInteractiveSurface(POINT point) const;
     void ApplyCursorForPoint(POINT point) const;
@@ -838,6 +788,11 @@ private:
     RECT ToolCardRect(size_t index) const;
     RECT ToolFavoriteRect(const RECT& card) const;
     void ToggleFavorite(ToolKind tool);
+    void UpdateFavoriteDrag(POINT point, ULONGLONG now);
+    void TickFavoriteDrag();
+    void CancelFavoriteDrag();
+    void FinishFavoriteDrag(POINT point);
+    void PaintFavoriteDrag(HDC hdc, const std::vector<const ToolDefinition*>& tools);
     std::wstring ActivationKeyLabel() const;
     std::wstring OutputButtonLabel() const;
     std::wstring StatusLabel(ConversionStatus status) const;
@@ -850,15 +805,6 @@ private:
     std::wstring CurrentDateTimeLabel() const;
     void RefreshClockDisplay();
     std::wstring StartPageLabel() const;
-    std::wstring ClockFormatLabel() const;
-    std::wstring ThemeLabel() const;
-    std::wstring BackgroundTypeLabel() const;
-    std::wstring BackgroundPresetLabel() const;
-    std::wstring BackgroundScaleLabel() const;
-    std::wstring BackgroundPositionLabel() const;
-    std::wstring BackgroundVignetteLabel() const;
-    std::wstring GradientDirectionLabel() const;
-    std::wstring UiSurfaceStyleLabel() const;
     std::wstring SmartTransferExpirationLabel() const;
     std::wstring SmartTransferHostStatusLabel() const;
     std::wstring SmartTransferClientStatusLabel() const;
@@ -871,6 +817,8 @@ private:
     void MinimizeToTray();
     void RestoreFromTray();
     void AddTrayIcon();
+    bool ShowSecurityNotice(const rex::security::Alert& notice,bool more=false);
+    void DeliverSecurityNotices(std::vector<rex::security::Alert> notices);
     void RemoveTrayIcon();
     void ShowTrayMenu(POINT screenPoint);
     int Dips(int value) const;
@@ -880,18 +828,7 @@ private:
     HWND hwnd_ = nullptr;
     ULONG_PTR gdiplusToken_ = 0;
     std::unique_ptr<Gdiplus::Bitmap> logo_;
-    std::unique_ptr<Gdiplus::Bitmap> autoClickerIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> fileConverterIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> mediaDownloaderIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> remindersIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> smartFileTransferIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> macroRecorderIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> videoCompressorIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> mediaEditorIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> equalizerIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> allToolsIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> settingsIcon_;
-    std::unique_ptr<Gdiplus::Bitmap> customImageIcon_;
+    std::unique_ptr<Gdiplus::Bitmap> settingsLogo_;
     std::unique_ptr<Gdiplus::Bitmap> autoClickerIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> fileConverterIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> mediaDownloaderIconTinted_;
@@ -901,15 +838,21 @@ private:
     std::unique_ptr<Gdiplus::Bitmap> videoCompressorIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> mediaEditorIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> equalizerIconTinted_;
+    std::unique_ptr<Gdiplus::Bitmap> securityIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> allToolsIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> settingsIconTinted_;
     std::unique_ptr<Gdiplus::Bitmap> customImageIconTinted_;
+    std::unique_ptr<Gdiplus::Bitmap> infoIconTinted_;
     HHOOK keyboardHook_ = nullptr;
     HHOOK mouseHook_ = nullptr;
     HANDLE singleInstanceMutex_ = nullptr;
     Page currentPage_ = Page::Favorites;
+    Page toolReturnPage_ = Page::AllTools;
     ToolKind currentTool_ = ToolKind::None;
+    ToolKind toolHelpTool_ = ToolKind::None;
     std::vector<ToolDefinition> tools_;
+    std::vector<std::wstring> favoriteOrder_;
+    rex::ui::FavoriteDrag favoriteDrag_;
     std::vector<const ToolDefinition*> visibleToolsCache_;
     AppSettings appSettings_;
     AutoClickerState autoClicker_;
@@ -927,6 +870,8 @@ private:
     std::vector<ConversionJob> conversionJobs_;
     MediaEditorPage mediaEditorPage_;
     EqualizerPage equalizerPage_;
+    rex::security::PageView securityPage_;
+    bool securityBalloon_ = false;
     ConversionOptions conversionOptions_;
     MediaDownloadOptions mediaDownloadOptions_;
     MediaDownloadJob mediaDownloadJob_;
@@ -938,6 +883,8 @@ private:
     VideoCompressionProgress videoCompressionProgress_;
     VideoCompressionResult videoCompressionResult_;
     UpdateChecker updateChecker_;
+    UpdateCheckRetry updateCheckRetry_;
+    bool updateRetryScheduled_ = false;
     AnimeWatchList animeWatchList_;
     AnimeSearchResponse animeSearchResponse_;
     std::vector<AnimeSearchResult> animeSearchResults_;
@@ -1020,7 +967,9 @@ private:
     std::wstring mediaStatusText_;
     UpdateCheckResult updateResult_;
     bool updateChecking_ = false;
-    bool updateInstalling_ = false;
+    std::unique_ptr<rex::updates::PreparedUpdate> pendingUpdate_;
+    bool updateReady_ = false;
+    double updateProgress_ = 0;
     bool updateCheckSilent_ = false;
     bool updateNotificationVisible_ = false;
     std::wstring allToolsSearchText_;
@@ -1050,6 +999,7 @@ private:
     bool animeCanLoadMore_ = false;
     bool animeAppendSearch_ = false;
     bool hasUpdateResult_ = false;
+    bool whatsNewPending_ = false;
     std::wstring updateInstallStatus_;
     int animeCurrentPage_ = 1;
     int selectedAnimeIndex_ = -1;
@@ -1100,12 +1050,16 @@ private:
     RECT reminderBannerSnoozeButtonRect_ {};
     RECT reminderBannerCompleteButtonRect_ {};
     RECT reminderBannerViewButtonRect_ {};
-    RECT reminderBannerCloseButtonRect_ {};
     RECT updateBannerUpdateButtonRect_ {};
     RECT updateBannerCloseButtonRect_ {};
     RECT contentRect_ {};
     RECT backButtonRect_ {};
+    RECT toolInfoButtonRect_ {};
+    RECT toolHelpPanelRect_ {};
+    RECT toolHelpCloseButtonRect_ {};
+    RECT toolHelpDoneButtonRect_ {};
     RECT allToolsSearchRect_ {};
+    rex::ui::ToolGridLayout toolGrid_;
     RECT allToolsSearchEditRect_ {};
     RECT startStopButtonRect_ {};
     RECT activationKeyButtonRect_ {};
@@ -1262,102 +1216,65 @@ private:
     RECT macroOverlayPlayButtonRect_ {};
     RECT macroOverlayStopPlaybackButtonRect_ {};
     RECT macroOverlayCloseButtonRect_ {};
-    RECT settingsCheckUpdatesButtonRect_ {};
-    RECT settingsDownloadUpdateButtonRect_ {};
-    RECT settingsGeneralTabRect_ {};
-    RECT settingsEqualizerTabRect_ {};
-    RECT settingsMacroRecorderTabRect_ {};
-    RECT settingsAppearanceTabRect_ {};
-    RECT settingsUpdatesTabRect_ {};
-    RECT settingsAboutTabRect_ {};
-    RECT settingsDefaultFolderRect_ {};
-    RECT settingsBrowseDefaultFolderButtonRect_ {};
-    RECT settingsStartPageButtonRect_ {};
-    RECT settingsMinimizeToTrayToggleRect_ {};
-    RECT settingsStartWithWindowsToggleRect_ {};
-    RECT settingsBetaFeaturesToggleRect_ {};
-    RECT settingsEqualizerStartupToggleRect_ {};
-    RECT settingsEqualizerRememberDeviceToggleRect_ {};
-    RECT settingsEqualizerAutoApplyToggleRect_ {};
-    RECT settingsEqualizerPreventClippingToggleRect_ {};
-    RECT settingsEqualizerTrayToggleRect_ {};
-    RECT settingsEqualizerTechnicalToggleRect_ {};
-    RECT settingsEqualizerSetupButtonRect_ {};
-    RECT settingsEqualizerProfilesButtonRect_ {};
-    RECT settingsEqualizerDiagnosticsButtonRect_ {};
-    RECT settingsExplorerContextToggleRect_ {};
-    RECT settingsMacroRecordHotkeyButtonRect_ {};
-    RECT settingsMacroPlayHotkeyButtonRect_ {};
-    RECT settingsMacroStopHotkeyButtonRect_ {};
-    RECT settingsMacroMouseModeButtonRect_ {};
-    RECT settingsMacroCaptureRateButtonRect_ {};
-    RECT settingsMacroPlaybackSpeedButtonRect_ {};
-    RECT settingsMacroStartDelayButtonRect_ {};
-    RECT settingsMacroLoopToggleRect_ {};
-    RECT settingsMacroTargetToggleRect_ {};
-    RECT settingsClockFormatButtonRect_ {};
-    RECT settingsClockPreviewRect_ {};
-    RECT settingsThemeButtonRect_ {};
-    std::array<RECT, 6> settingsThemePresetRects_ {};
-    RECT settingsUseDefaultThemeButtonRect_ {};
-    RECT settingsBackgroundTypeButtonRect_ {};
-    std::array<RECT, 3> settingsBackgroundModeRects_ {};
-    RECT settingsBackgroundEnabledToggleRect_ {};
-    RECT settingsBackgroundChooseButtonRect_ {};
-    RECT settingsBackgroundRemoveButtonRect_ {};
-    RECT settingsAppearanceThemeSectionRect_ {};
-    std::array<RECT, 3> settingsAppearancePageTabRects_ {};
-    RECT settingsAppearanceBackgroundSectionRect_ {};
-    RECT settingsAppearanceEditorRect_ {};
-    RECT settingsAppearanceInterfaceSectionRect_ {};
-    RECT settingsAppearanceMotionSectionRect_ {};
-    RECT settingsAppearanceColorSectionRect_ {};
-    RECT settingsAppearancePreviewRect_ {};
     RECT settingsAppearancePreviewCanvasRect_ {};
-    RECT settingsAppearancePreviewFitButtonRect_ {};
-    RECT settingsAppearancePreviewCenterButtonRect_ {};
-    RECT settingsAppearancePreviewResetButtonRect_ {};
-    RECT settingsAppearancePreviewRotateLeftButtonRect_ {};
-    RECT settingsAppearancePreviewRotateRightButtonRect_ {};
-    RECT settingsAppearanceImageZoomTrackRect_ {};
-    RECT settingsAppearanceImageZoomThumbRect_ {};
-    RECT settingsAppearanceImageRotationTrackRect_ {};
-    RECT settingsAppearanceImageRotationThumbRect_ {};
-    RECT settingsBackgroundPresetButtonRect_ {};
-    RECT settingsBackgroundOpacityTrackRect_ {};
-    RECT settingsBackgroundOpacityThumbRect_ {};
-    RECT settingsBackgroundBlurTrackRect_ {};
-    RECT settingsBackgroundBlurThumbRect_ {};
-    RECT settingsBackgroundDarkenTrackRect_ {};
-    RECT settingsBackgroundDarkenThumbRect_ {};
-    RECT settingsBackgroundTintTrackRect_ {};
-    RECT settingsBackgroundTintThumbRect_ {};
-    RECT settingsBackgroundBlendToggleRect_ {};
-    RECT settingsBackgroundReadabilityToggleRect_ {};
-    RECT settingsBackgroundScaleButtonRect_ {};
-    RECT settingsBackgroundPositionButtonRect_ {};
-    RECT settingsBackgroundVignetteButtonRect_ {};
-    RECT settingsGradientColor1ButtonRect_ {};
-    RECT settingsGradientColor2ButtonRect_ {};
-    RECT settingsGradientDirectionButtonRect_ {};
-    RECT settingsGradientIntensityTrackRect_ {};
-    RECT settingsGradientIntensityThumbRect_ {};
-    RECT settingsGradientBlendToggleRect_ {};
-    RECT settingsBackgroundOffsetXTrackRect_ {};
-    RECT settingsBackgroundOffsetXThumbRect_ {};
-    RECT settingsBackgroundOffsetYTrackRect_ {};
-    RECT settingsBackgroundOffsetYThumbRect_ {};
-    std::array<RECT, 3> settingsUiSurfaceStyleRects_ {};
-    RECT settingsUiSurfaceOpacityTrackRect_ {};
-    RECT settingsUiSurfaceOpacityThumbRect_ {};
-    RECT settingsBorderEdgeGlowToggleRect_ {};
-    RECT settingsHighlightColorButtonRect_ {};
-    RECT settingsUseThemeInterfaceColorsButtonRect_ {};
-    RECT settingsSmoothScrollingToggleRect_ {};
-    RECT settingsResetBackgroundButtonRect_ {};
-    RECT settingsResetAppearanceButtonRect_ {};
-    RECT settingsGithubButtonRect_ {};
-    RECT settingsReportIssueButtonRect_ {};
+    RECT studioPreview_ {}, studioClock_{}, studioClockLabel_{}, rotationTools_{};
+    RECT studioSceneRect_{};
+    bool studioExpanded_=false;
+    int studioRestoreY_=0;
+    std::vector<RECT> studioSamples_;
+    int studioHotSample_=-1;
+    void ExpandStudio(bool expand);
+    void HoverStudio(POINT point);
+    HWND studioHexEdit_=nullptr;
+    bool FinishStudioHex(bool apply,bool validate=false);
+    void EditStudioHex(RECT bounds);
+    RECT studioStyleHint_{};
+    enum class StudioSave { Ready, Saved, Failed };
+    StudioSave studioSave_=StudioSave::Ready;
+    struct Adjustment {
+        RECT bounds;
+        std::function<void(int)> set;
+        int low,high;
+        bool wallpaper;
+    };
+    RECT gradientStrip_{};
+    bool draftWallpaper_=false;
+    std::optional<bool> showAdjustments_;
+    std::vector<Adjustment> adjustments_;
+    std::optional<Adjustment> activeAdjustment_;
+    std::optional<Look> beforeDraft_;
+    rex::studio::History studioHistory_;
+    int studioScroll_[3]{}, studioBodyTop_=0, studioScene_=0;
+    bool studioLoaded_=false, studioGuides_=true, compareOriginal_=false, showFinishes_=true;
+    bool canvasPinned_=false;
+    int pinnedAdjustments_=0;
+    SIZE pictureDimensions_{};
+    std::string comparisonKey_;
+    std::unique_ptr<Gdiplus::Bitmap> comparisonImage_, presetImage_;
+    int previewPreset_=-1;
+    unsigned previewRequest_=0;
+    std::array<std::unique_ptr<Gdiplus::Bitmap>,7> previewIcons_;
+    std::unique_ptr<Gdiplus::Bitmap> draftSource_;
+    std::vector<rex::studio::Preset> studioPresets_;
+    std::string studioBytes_;
+    std::vector<COLORREF> recentColors_;
+    std::vector<std::wstring> recentImages_;
+    int selectedStop_=0;
+    std::array<std::unique_ptr<Gdiplus::Bitmap>,8> finishPreviews_;
+    struct StudioTile
+    {
+        UINT dpi=0;
+        std::unique_ptr<Gdiplus::Bitmap> image;
+    };
+    std::array<StudioTile,6> themeTiles_;
+    std::array<StudioTile,3> materialTiles_;
+    std::array<StudioTile,32> presetTiles_;
+    std::array<std::unique_ptr<Gdiplus::Bitmap>,32> presetBackdrops_;
+    std::string finishKey_;
+    std::future<std::unique_ptr<Gdiplus::Bitmap>> wallpaperJob_;
+    unsigned wallpaperVersion_=0, jobVersion_=0;
+    bool renderAgain_=false;
+    bool appActive_=true, systemMotion_=true;
     RECT animeSearchTabRect_ {};
     RECT animeListTabRect_ {};
     RECT animeAiringTabRect_ {};
@@ -1433,6 +1350,10 @@ private:
     std::vector<bool> dropdownEnabled_;
     int dropdownSelectedValue_ = 0;
     int hoverDropdownIndex_ = -1;
+    int dropdownFirst_ = 0;
+    int dropdownRows_ = 0;
+    int settingsWheelDelta_ = 0;
+    std::function<void(int)> settingsChoice_;
     HWND mediaUrlEdit_ = nullptr;
     HWND mediaFileNameEdit_ = nullptr;
     HWND videoCompressorTargetEdit_ = nullptr;
@@ -1471,13 +1392,10 @@ private:
     bool toolGlowRedrawPending_ = false;
     std::map<UINT_PTR, rex::ui::SwitchAnimationState> toggleSwitchAnimations_;
     std::wstring lastClockLabel_;
-    HANDLE clockTimerQueueTimer_ = nullptr;
-    std::atomic_bool clockTickPosted_ { false };
     bool scrollBarHovered_ = false;
     bool speedSliderDragging_ = false;
     bool converterQualityDragging_ = false;
     bool scrollBarDragging_ = false;
-    AppearanceSlider appearanceSliderDragging_ = AppearanceSlider::None;
     bool appearancePreviewDragging_ = false;
     bool appearancePreviewRedrawPending_ = false;
     POINT appearancePreviewDragStart_ {};
@@ -1494,6 +1412,7 @@ private:
     int scrollBarDragOffsetY_ = 0;
     int scrollOffsetY_ = 0;
     int allToolsScrollOffsetY_ = 0;
+    int favoritesScrollOffsetY_ = 0;
     int smoothScrollVisualOffsetY_ = 0;
     int smoothScrollTargetOffsetY_ = 0;
     int scrollWheelDeltaRemainder_ = 0;
@@ -1504,15 +1423,11 @@ private:
     int scrollContentHeight_ = 0;
     std::unique_ptr<Gdiplus::Bitmap> appearanceSourceBitmap_;
     std::unique_ptr<Gdiplus::Bitmap> appearanceBackgroundCache_;
-    std::unique_ptr<Gdiplus::Bitmap> appearancePreviewBackgroundCache_;
-    SIZE appearancePreviewBackgroundCacheSize_ {};
-    bool appearancePreviewBackgroundCacheDirty_ = true;
-    bool appearancePreviewBackgroundCachePositioning_ = false;
-    bool appearancePreviewBackgroundCacheDraft_ = false;
     HDC appearanceBackgroundCacheDc_ = nullptr;
     HBITMAP appearanceBackgroundCacheBitmap_ = nullptr;
     HBITMAP appearanceBackgroundCachePreviousBitmap_ = nullptr;
     SIZE appearanceBackgroundCacheSize_ {};
+    SIZE nativeSize_ {};
     bool appearanceBackgroundCacheDirty_ = true;
     bool appearanceSourceReloadPending_ = true;
     std::wstring appearanceStatusMessage_;

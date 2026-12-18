@@ -17,7 +17,7 @@
 
 namespace
 {
-constexpr int kMaxNaturalReminderMinutes = 10 * 366 * 24 * 60;
+constexpr int kMaxNaturalReminderSeconds = 10 * 366 * 24 * 60 * 60;
 
 std::wstring Utf8ToWide(const std::string& text)
 {
@@ -650,7 +650,7 @@ std::optional<int> MonthFromName(const std::wstring& text)
     return found->second;
 }
 
-bool ParseHourMinuteText(const std::wstring& text, int& hour, int& minute)
+bool ParseHourMinuteText(const std::wstring& text, int& hour, int& minute, int* second = nullptr)
 {
     std::wstring value = ToLower(Trim(text));
     const bool hasPm = value.find(L"pm") != std::wstring::npos;
@@ -662,7 +662,8 @@ bool ParseHourMinuteText(const std::wstring& text, int& hour, int& minute)
 
     int parsedHour = 0;
     int parsedMinute = 0;
-    if (swscanf_s(value.c_str(), L"%d:%d", &parsedHour, &parsedMinute) < 1)
+    int parsedSecond = 0;
+    if (swscanf_s(value.c_str(), L"%d:%d:%d", &parsedHour, &parsedMinute, &parsedSecond) < 1)
     {
         return false;
     }
@@ -679,13 +680,14 @@ bool ParseHourMinuteText(const std::wstring& text, int& hour, int& minute)
     {
         parsedHour += 12;
     }
-    if (parsedHour < 0 || parsedHour > 23 || parsedMinute < 0 || parsedMinute > 59)
+    if (parsedHour < 0 || parsedHour > 23 || parsedMinute < 0 || parsedMinute > 59 || parsedSecond < 0 || parsedSecond > 59)
     {
         return false;
     }
 
     hour = parsedHour;
     minute = parsedMinute;
+    if (second) *second = parsedSecond;
     return true;
 }
 }
@@ -837,7 +839,9 @@ ReminderStatus ReminderScheduler::StatusFor(const Reminder& reminder, std::chron
     {
         return ReminderStatus::DueSoon;
     }
-    if (now < *dueAt + std::chrono::minutes(5))
+    const auto snoozedUntil = ReminderService::ParseLocalIso(reminder.snoozedUntil);
+    const auto notificationAt = snoozedUntil && *snoozedUntil > *dueAt ? *snoozedUntil : *dueAt;
+    if (now < notificationAt + std::chrono::minutes(5))
     {
         return ReminderStatus::DueNow;
     }
@@ -898,8 +902,8 @@ ReminderAlert ReminderBannerManager::ChooseAlert(const ReminderList& list, std::
     const Reminder* best = nullptr;
     auto priorityOf = [](ReminderStatus status)
     {
-        if (status == ReminderStatus::Overdue) return 0;
-        if (status == ReminderStatus::DueNow) return 1;
+        if (status == ReminderStatus::DueNow) return 0;
+        if (status == ReminderStatus::Overdue) return 1;
         if (status == ReminderStatus::DueSoon) return 2;
         return 3;
     };
@@ -1065,7 +1069,8 @@ std::optional<std::chrono::system_clock::time_point> ReminderService::ParseDateA
 
     int hour = allDay ? 9 : 0;
     int minute = 0;
-    if (!allDay && !ParseHourMinuteText(timeText, hour, minute))
+    int second = 0;
+    if (!allDay && !ParseHourMinuteText(timeText, hour, minute, &second))
     {
         return std::nullopt;
     }
@@ -1076,6 +1081,7 @@ std::optional<std::chrono::system_clock::time_point> ReminderService::ParseDateA
     local.tm_mday = day;
     local.tm_hour = hour;
     local.tm_min = minute;
+    local.tm_sec = second;
     return FromLocalTm(local);
 }
 
@@ -1151,7 +1157,7 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
         for (wchar_t ch : value)
         {
             parsed = parsed * 10 + static_cast<long long>(ch - L'0');
-            if (parsed > kMaxNaturalReminderMinutes)
+            if (parsed > kMaxNaturalReminderSeconds)
             {
                 return false;
             }
@@ -1250,46 +1256,50 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
         return false;
     };
 
-    auto unitToMinutes = [](const std::wstring& unit)
+    auto unitToSeconds = [](const std::wstring& unit)
     {
-        if (unit.find(L"minute") == 0 || unit == L"min" || unit == L"mins" || unit == L"mn" || unit == L"m")
+        if (unit == L"second" || unit == L"seconds" || unit == L"sec" || unit == L"secs" || unit == L"s")
         {
             return 1;
         }
-        if (unit.find(L"hour") == 0 || unit == L"hr" || unit == L"hrs" || unit == L"h")
+        if (unit.find(L"minute") == 0 || unit == L"min" || unit == L"mins" || unit == L"mn" || unit == L"m")
         {
             return 60;
         }
+        if (unit.find(L"hour") == 0 || unit == L"hr" || unit == L"hrs" || unit == L"h")
+        {
+            return 60 * 60;
+        }
         if (unit.find(L"day") == 0 || unit == L"d")
         {
-            return 24 * 60;
+            return 24 * 60 * 60;
         }
         if (unit.find(L"week") == 0 || unit == L"wk" || unit == L"wks" || unit == L"w")
         {
-            return 24 * 7 * 60;
+            return 24 * 7 * 60 * 60;
         }
         return 0;
     };
 
-    auto addMinutes = [](long long& totalMinutes, int amount, int unitMinutes)
+    auto addSeconds = [](long long& totalSeconds, int amount, int unitSeconds)
     {
-        if (amount <= 0 || unitMinutes <= 0)
+        if (amount <= 0 || unitSeconds <= 0)
         {
             return false;
         }
-        const long long addition = static_cast<long long>(amount) * unitMinutes;
-        if (addition <= 0 || totalMinutes + addition > kMaxNaturalReminderMinutes)
+        const long long addition = static_cast<long long>(amount) * unitSeconds;
+        if (addition <= 0 || totalSeconds + addition > kMaxNaturalReminderSeconds)
         {
             return false;
         }
-        totalMinutes += addition;
+        totalSeconds += addition;
         return true;
     };
 
-    auto parseCompactDurationToken = [&](const std::wstring& value, int& minutes)
+    auto parseCompactDurationToken = [&](const std::wstring& value, int& seconds)
     {
-        minutes = 0;
-        long long totalMinutes = 0;
+        seconds = 0;
+        long long totalSeconds = 0;
         bool parsedAny = false;
         size_t position = 0;
         while (position < value.size())
@@ -1320,26 +1330,26 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
                 return false;
             }
 
-            const int unitMinutes = unitToMinutes(value.substr(unitStart, position - unitStart));
-            if (!addMinutes(totalMinutes, amount, unitMinutes))
+            const int unitSeconds = unitToSeconds(value.substr(unitStart, position - unitStart));
+            if (!addSeconds(totalSeconds, amount, unitSeconds))
             {
                 return false;
             }
             parsedAny = true;
         }
 
-        if (!parsedAny || totalMinutes <= 0 || totalMinutes > kMaxNaturalReminderMinutes)
+        if (!parsedAny || totalSeconds <= 0 || totalSeconds > kMaxNaturalReminderSeconds)
         {
             return false;
         }
-        minutes = static_cast<int>(totalMinutes);
+        seconds = static_cast<int>(totalSeconds);
         return true;
     };
 
-    auto parseRelativeDuration = [&](size_t startIndex, int& totalMinutes)
+    auto parseRelativeDuration = [&](size_t startIndex, int& totalSeconds)
     {
         bool parsedAny = false;
-        long long accumulatedMinutes = 0;
+        long long accumulatedSeconds = 0;
 
         for (size_t index = startIndex; index < tokens.size();)
         {
@@ -1362,10 +1372,10 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
                 }
                 if (unitIndex < tokens.size())
                 {
-                    const int unitMinutes = unitToMinutes(tokens[unitIndex]);
-                    if (unitMinutes > 0)
+                    const int unitSeconds = unitToSeconds(tokens[unitIndex]);
+                    if (unitSeconds > 0)
                     {
-                        if (!addMinutes(accumulatedMinutes, std::max(1, unitMinutes / 2), 1))
+                        if (!addSeconds(accumulatedSeconds, std::max(1, unitSeconds / 2), 1))
                         {
                             return false;
                         }
@@ -1381,10 +1391,10 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
             if (parseAmountAt(index, amount, amountTokens) &&
                 index + amountTokens < tokens.size())
             {
-                const int unitMinutes = unitToMinutes(tokens[index + amountTokens]);
-                if (unitMinutes > 0)
+                const int unitSeconds = unitToSeconds(tokens[index + amountTokens]);
+                if (unitSeconds > 0)
                 {
-                    if (!addMinutes(accumulatedMinutes, amount, unitMinutes))
+                    if (!addSeconds(accumulatedSeconds, amount, unitSeconds))
                     {
                         return false;
                     }
@@ -1394,10 +1404,10 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
                 }
             }
 
-            int compactMinutes = 0;
-            if (parseCompactDurationToken(tokens[index], compactMinutes))
+            int compactSeconds = 0;
+            if (parseCompactDurationToken(tokens[index], compactSeconds))
             {
-                if (!addMinutes(accumulatedMinutes, compactMinutes, 1))
+                if (!addSeconds(accumulatedSeconds, compactSeconds, 1))
                 {
                     return false;
                 }
@@ -1411,10 +1421,10 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
                 (tokens[index] == L"a" || tokens[index] == L"an") &&
                 tokens[index + 1] == L"half")
             {
-                const int unitMinutes = unitToMinutes(tokens[index + 2]);
-                if (unitMinutes > 0)
+                const int unitSeconds = unitToSeconds(tokens[index + 2]);
+                if (unitSeconds > 0)
                 {
-                    if (!addMinutes(accumulatedMinutes, std::max(1, unitMinutes / 2), 1))
+                    if (!addSeconds(accumulatedSeconds, std::max(1, unitSeconds / 2), 1))
                     {
                         return false;
                     }
@@ -1426,29 +1436,29 @@ bool ReminderService::TryParseNaturalDue(const std::wstring& text, std::chrono::
             break;
         }
 
-        if (!parsedAny || accumulatedMinutes <= 0 || accumulatedMinutes > kMaxNaturalReminderMinutes)
+        if (!parsedAny || accumulatedSeconds <= 0 || accumulatedSeconds > kMaxNaturalReminderSeconds)
         {
-            totalMinutes = 0;
+            totalSeconds = 0;
             return false;
         }
-        totalMinutes = static_cast<int>(accumulatedMinutes);
+        totalSeconds = static_cast<int>(accumulatedSeconds);
         return true;
     };
 
     for (size_t index = 0; index < tokens.size(); ++index)
     {
-        int totalMinutes = 0;
+        int totalSeconds = 0;
         if (tokens[index] == L"in" &&
             index + 1 < tokens.size() &&
-            parseRelativeDuration(index + 1, totalMinutes))
+            parseRelativeDuration(index + 1, totalSeconds))
         {
-            dueAt = now + std::chrono::minutes(totalMinutes);
+            dueAt = now + std::chrono::seconds(totalSeconds);
             allDay = false;
             return true;
         }
-        if (parseRelativeDuration(index, totalMinutes))
+        if (parseRelativeDuration(index, totalSeconds))
         {
-            dueAt = now + std::chrono::minutes(totalMinutes);
+            dueAt = now + std::chrono::seconds(totalSeconds);
             allDay = false;
             return true;
         }
@@ -1749,7 +1759,12 @@ std::wstring ReminderService::DueLabel(const Reminder& reminder, std::chrono::sy
 
 std::wstring ReminderService::CountdownLabel(const Reminder& reminder, std::chrono::system_clock::time_point now)
 {
-    const auto dueAt = ParseLocalIso(reminder.dueAt);
+    auto dueAt = ParseLocalIso(reminder.dueAt);
+    if (const auto snoozedUntil = ParseLocalIso(reminder.snoozedUntil);
+        dueAt && snoozedUntil && *snoozedUntil > *dueAt)
+    {
+        dueAt = snoozedUntil;
+    }
     if (!dueAt)
     {
         return L"Invalid date";
@@ -1783,9 +1798,18 @@ std::wstring ReminderService::CountdownLabel(const Reminder& reminder, std::chro
             label += L" " + unitLabel(minutes, L"minute", L"minutes");
         }
     }
+    else if (minutes > 0)
+    {
+        label = unitLabel(minutes, L"minute", L"minutes");
+    }
+    else if (seconds == 0 && now >= *dueAt)
+    {
+        return L"Due now";
+    }
     else
     {
-        label = unitLabel(std::max<long long>(1, minutes), L"minute", L"minutes");
+        const auto remaining = std::chrono::ceil<std::chrono::seconds>(*dueAt - now).count();
+        label = unitLabel(overdue ? seconds : remaining, L"second", L"seconds");
     }
     return overdue ? label + L" overdue" : L"in " + label;
 }

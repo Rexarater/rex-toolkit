@@ -1,4 +1,6 @@
 #include "UpdateChecker.h"
+#include "AppConstants.h"
+#include <nlohmann/json.hpp>
 
 #include <windows.h>
 #include <winhttp.h>
@@ -7,6 +9,7 @@
 #include <cctype>
 #include <charconv>
 #include <cwctype>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -302,6 +305,11 @@ private:
     size_t position_ = 0;
 };
 
+bool ValidChecksum(const std::wstring& checksum)
+{
+    return checksum.size() == 64 && checksum.find_first_not_of(L"0123456789abcdefABCDEF") == std::wstring::npos;
+}
+
 std::wstring StatusMessage(UpdateCheckStatus status)
 {
     switch (status)
@@ -314,7 +322,10 @@ std::wstring StatusMessage(UpdateCheckStatus status)
         return L"Could not check for updates. The update information is missing latestVersion.";
     case UpdateCheckStatus::MissingDownloadUrl:
         return L"Could not check for updates. The update information is missing downloadUrl.";
+    case UpdateCheckStatus::InvalidChecksum:
+        return L"Missing or invalid SHA-256 checksum. Check for updates again later.";
     case UpdateCheckStatus::ServerError:
+    case UpdateCheckStatus::TemporaryServerError:
         return L"Could not check for updates. The update server returned an error.";
     case UpdateCheckStatus::Timeout:
         return L"Could not check for updates. The request timed out.";
@@ -324,6 +335,20 @@ std::wstring StatusMessage(UpdateCheckStatus status)
         return L"Could not check for updates. Please check your internet connection and try again.";
     }
 }
+}
+
+unsigned UpdateCheckRetry::NextDelayMs(UpdateCheckStatus status)
+{
+    if (status != UpdateCheckStatus::NetworkError && status != UpdateCheckStatus::Timeout &&
+        status != UpdateCheckStatus::TemporaryServerError)
+    {
+        Reset();
+        return 0;
+    }
+    constexpr unsigned minutes[] { 1, 5, 15, 60 };
+    const unsigned delay = minutes[attempt_] * 60000;
+    if (attempt_ + 1 < std::size(minutes)) ++attempt_;
+    return delay;
 }
 
 bool SemanticVersion::TryParse(const std::wstring& text, SemanticVersion& version)
@@ -397,7 +422,7 @@ UpdateCheckResult UpdateChecker::CheckForUpdates(const std::wstring& currentVers
     UpdateCheckResult result;
     result.currentVersion = currentVersion;
 
-    if (!IsSafeHttpUrl(manifestUrl))
+    if (manifestUrl != UPDATE_MANIFEST_URL)
     {
         result.status = UpdateCheckStatus::InvalidUrl;
         result.errorMessage = StatusMessage(result.status);
@@ -414,6 +439,54 @@ UpdateCheckResult UpdateChecker::CheckForUpdates(const std::wstring& currentVers
         return result;
     }
 
+    result = EvaluateManifest(currentVersion, responseBody);
+    if (result.status != UpdateCheckStatus::UpdateAvailable) return result;
+    const auto endpoint = L"https://api.github.com/repos/Rexarater/rex-toolkit/releases/tags/v" + result.latestVersion;
+    const bool fetched=FetchUrl(endpoint, responseBody, fetchError, fetchStatus);
+    if (!fetched || !ConfirmRelease(result,responseBody))
+    {
+        result.status = fetched ? UpdateCheckStatus::UnconfirmedRelease : fetchStatus;
+        result.errorMessage = L"Could not confirm the published GitHub release and its SHA-256 digest. Installation is blocked. Try again later.";
+    }
+    return result;
+}
+
+// A second check against the published asset. Both sources still trust the repository owner.
+bool UpdateChecker::ConfirmRelease(UpdateCheckResult& result, const std::string& published)
+{
+    result.publishedBytes=0;
+    if (result.status!=UpdateCheckStatus::UpdateAvailable || !IsReleasePackage(result) ||
+        published.size()>kMaxManifestBytes) return false;
+    try
+    {
+        using Json=nlohmann::json;
+        const auto release=Json::parse(published,[](int depth,Json::parse_event_t,Json&){
+            if (depth>20) throw std::invalid_argument("release depth");
+            return true;
+        });
+        auto wide=[](const Json& field){return Utf8ToWide(field.get<std::string>());};
+        if (release.at("draft")!=false || release.at("prerelease")!=false ||
+            wide(release.at("tag_name"))!=L"v"+result.latestVersion || !release.at("assets").is_array()) return false;
+        unsigned long long size=0;
+        for (const auto& asset:release.at("assets"))
+        {
+            if (wide(asset.at("browser_download_url"))!=result.downloadUrl) continue;
+            if (size || asset.at("state")!="uploaded" || !asset.at("size").is_number_unsigned()) return false;
+            const auto digest=wide(asset.at("digest"));
+            if (digest.size()!=71 || _wcsicmp(digest.c_str(),(L"sha256:"+result.sha256).c_str())) return false;
+            size=asset.at("size").get<unsigned long long>();
+            if (!size || size>2ull*1024*1024*1024) return false;
+        }
+        result.publishedBytes=size;
+        return size!=0;
+    }
+    catch (const std::exception&) { return false; }
+}
+
+UpdateCheckResult UpdateChecker::EvaluateManifest(const std::wstring& currentVersion, const std::string& responseBody)
+{
+    UpdateCheckResult result;
+    result.currentVersion = currentVersion;
     UpdateInfo info;
     if (!ParseUpdateInfo(responseBody, info, result))
     {
@@ -426,14 +499,8 @@ UpdateCheckResult UpdateChecker::CheckForUpdates(const std::wstring& currentVers
 
     result.latestVersion = info.latestVersion;
     result.downloadUrl = info.downloadUrl;
-    result.releaseNotes = info.releaseNotes;
-
-    if (!IsSafeHttpUrl(result.downloadUrl))
-    {
-        result.status = UpdateCheckStatus::InvalidUrl;
-        result.errorMessage = L"Could not check for updates. The download URL is invalid.";
-        return result;
-    }
+    result.sha256 = info.sha256;
+    result.releaseNotes = std::move(info.releaseNotes);
 
     SemanticVersion localVersion;
     SemanticVersion remoteVersion;
@@ -448,30 +515,21 @@ UpdateCheckResult UpdateChecker::CheckForUpdates(const std::wstring& currentVers
     result.status = localVersion.CompareTo(remoteVersion) < 0
         ? UpdateCheckStatus::UpdateAvailable
         : UpdateCheckStatus::UpToDate;
+    if (result.status == UpdateCheckStatus::UpdateAvailable && !IsReleasePackage(result))
+    {
+        result.status = ValidChecksum(result.sha256) ? UpdateCheckStatus::InvalidUrl : UpdateCheckStatus::InvalidChecksum;
+        result.errorMessage = StatusMessage(result.status);
+    }
     return result;
 }
 
-bool UpdateChecker::IsSafeHttpUrl(const std::wstring& url)
+bool UpdateChecker::IsReleasePackage(const UpdateCheckResult& result)
 {
-    URL_COMPONENTSW components {};
-    components.dwStructSize = sizeof(components);
-    components.dwSchemeLength = static_cast<DWORD>(-1);
-    components.dwHostNameLength = static_cast<DWORD>(-1);
-    components.dwUrlPathLength = static_cast<DWORD>(-1);
-    components.dwExtraInfoLength = static_cast<DWORD>(-1);
-
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &components))
-    {
-        return false;
-    }
-
-    if (components.dwHostNameLength == 0)
-    {
-        return false;
-    }
-
-    return components.nScheme == INTERNET_SCHEME_HTTP ||
-        components.nScheme == INTERNET_SCHEME_HTTPS;
+    const auto& version = result.latestVersion;
+    return version.find_first_not_of(L"0123456789.") == std::wstring::npos &&
+        result.downloadUrl == L"https://github.com/Rexarater/rex-toolkit/releases/download/v" +
+            version + L"/RexsToolkit_v" + version + L".zip" &&
+        ValidChecksum(result.sha256);
 }
 
 bool UpdateChecker::FetchUrl(const std::wstring& url, std::string& responseBody, std::wstring& errorMessage, UpdateCheckStatus& errorStatus)
@@ -491,7 +549,7 @@ bool UpdateChecker::FetchUrl(const std::wstring& url, std::string& responseBody,
     }
 
     const bool secure = components.nScheme == INTERNET_SCHEME_HTTPS;
-    if (!secure && components.nScheme != INTERNET_SCHEME_HTTP)
+    if (!secure)
     {
         errorStatus = UpdateCheckStatus::InvalidUrl;
         errorMessage = StatusMessage(errorStatus);
@@ -551,7 +609,9 @@ bool UpdateChecker::FetchUrl(const std::wstring& url, std::string& responseBody,
         return false;
     }
 
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+    DWORD redirects=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&redirects,sizeof(redirects)) ||
+        !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request, nullptr))
     {
         errorStatus = IsTimeoutError() ? UpdateCheckStatus::Timeout : UpdateCheckStatus::NetworkError;
@@ -576,7 +636,9 @@ bool UpdateChecker::FetchUrl(const std::wstring& url, std::string& responseBody,
 
     if (statusCode < 200 || statusCode >= 300)
     {
-        errorStatus = UpdateCheckStatus::ServerError;
+        const bool transient = statusCode == 408 || statusCode == 429 ||
+            statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504;
+        errorStatus = transient ? UpdateCheckStatus::TemporaryServerError : UpdateCheckStatus::ServerError;
         std::wostringstream message;
         message << L"Could not check for updates. The server returned HTTP " << statusCode << L".";
         errorMessage = message.str();
@@ -659,14 +721,14 @@ bool UpdateChecker::ParseUpdateInfo(const std::string& json, UpdateInfo& info, U
 
     info.latestVersion = Utf8ToWide(latest->second);
     info.downloadUrl = Utf8ToWide(download->second);
-    const auto notes = arrays.find("releaseNotes");
-    if (notes != arrays.end())
-    {
-        for (const std::string& note : notes->second)
-        {
-            info.releaseNotes.push_back(Utf8ToWide(note));
-        }
-    }
+    const auto checksum = strings.find("sha256");
+    if (checksum != strings.end()) info.sha256 = Utf8ToWide(checksum->second);
+    for (const auto& note : arrays["releaseNotes"])
+        info.releaseNotes.entries.push_back(Utf8ToWide(note));
+    for (const auto& name : arrays["releaseFeatures"])
+        info.releaseNotes.features.push_back(Utf8ToWide(name));
+    info.releaseNotes.greeting = Utf8ToWide(strings["releaseGreeting"]);
+    info.releaseNotes.signature = Utf8ToWide(strings["releaseSignature"]);
 
     if (info.latestVersion.empty() || info.downloadUrl.empty())
     {
